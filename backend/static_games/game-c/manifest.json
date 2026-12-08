@@ -1,0 +1,10 @@
+{
+  "protocol_version": "1",
+  "entry": "index.html",
+  "title": "猫接鱼",
+  "hint": "方向键控制猫，接到 3 条鱼获胜",
+  "assets": [
+    "assets/player.png"
+  ],
+  "postMessage": true
+}

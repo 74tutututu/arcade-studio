@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>点击消色</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:monospace;color:#e2e8f0}
+#board{display:grid;gap:4px;margin-bottom:12px}
+.cell{width:40px;height:40px;border-radius:6px;cursor:pointer;transition:opacity .1s}
+.cell:hover{opacity:.8}
+#ui{font-size:14px;margin-bottom:12px}
+#msg{font-size:16px;color:#a3e635;min-height:20px}
+</style>
+</head>
+<body>
+<div id="ui">已消：<b id="score">0</b></div>
+<div id="board"></div>
+<div id="msg"></div>
+<script>
+const COLS=7,ROWS=7,COLORS=['#f87171','#60a5fa','#4ade80','#facc15','#c084fc'];
+let grid=Array.from({length:ROWS},()=>Array.from({length:COLS},()=>COLORS[Math.floor(Math.random()*COLORS.length)]));
+let total=COLS*ROWS,removed=0,score=0;
+
+function render(){
+  const board=document.getElementById('board');
+  board.style.gridTemplateColumns=`repeat(${COLS},40px)`;
+  board.innerHTML='';
+  for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){
+    const div=document.createElement('div');
+    div.className='cell';
+    if(grid[r][c]){div.style.background=grid[r][c];div.onclick=()=>click(r,c);}
+    else{div.style.visibility='hidden';}
+    board.appendChild(div);
+  }
+}
+
+function click(r,c){
+  if(!grid[r][c])return;
+  const color=grid[r][c];
+  const cells=flood(r,c,color);
+  if(cells.length<1)return;
+  for(const[rr,cc]of cells)grid[rr][cc]=null;
+  removed+=cells.length;score+=cells.length*cells.length;
+  document.getElementById('score').textContent=score;
+  render();
+  if(removed>=total){
+    document.getElementById('msg').textContent='全部消除！';
+    window.parent.postMessage({type:'GAME_OVER',score},'*');
+  }
+}
+
+function flood(r,c,color){
+  const visited=new Set(),queue=[[r,c]],res=[];
+  while(queue.length){
+    const[rr,cc]=queue.pop();
+    const key=rr+','+cc;
+    if(visited.has(key))continue;
+    if(rr<0||rr>=ROWS||cc<0||cc>=COLS||grid[rr][cc]!==color)continue;
+    visited.add(key);res.push([rr,cc]);
+    queue.push([rr-1,cc],[rr+1,cc],[rr,cc-1],[rr,cc+1]);
+  }
+  return res;
+}
+
+render();
+</script>
+</body>
+</html>

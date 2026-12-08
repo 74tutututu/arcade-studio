@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>方块接球</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0f172a;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:monospace;color:#e2e8f0}
+canvas{border:2px solid #334155;border-radius:4px}
+#ui{margin-bottom:12px;font-size:14px;display:flex;gap:24px}
+#msg{margin-top:12px;font-size:16px;color:#a3e635}
+</style>
+</head>
+<body>
+<div id="ui"><span>已接：<b id="caught">0</b>/10</span><span>剩余：<b id="time">60</b>s</span></div>
+<canvas id="c" width="400" height="480"></canvas>
+<div id="msg"></div>
+<script>
+const c=document.getElementById('c'),ctx=c.getContext('2d');
+const W=400,H=480,PW=80,PH=12,BALL_R=10,BALL_SPD=3;
+let px=(W-PW)/2,keys={},caught=0,over=false,tick=0,elapsed=0,lastT=0;
+let balls=[spawnBall()];
+
+function spawnBall(){return{x:BALL_R+Math.random()*(W-2*BALL_R),y:-BALL_R,vy:BALL_SPD+Math.random()*2};}
+
+document.addEventListener('keydown',e=>keys[e.key]=true);
+document.addEventListener('keyup',e=>keys[e.key]=false);
+
+function update(dt){
+  if(over)return;
+  elapsed+=dt;
+  const rem=Math.max(0,60-Math.floor(elapsed/1000));
+  document.getElementById('time').textContent=rem;
+  if(rem<=0){end(false);return;}
+  if(keys['ArrowLeft'])px=Math.max(0,px-6);
+  if(keys['ArrowRight'])px=Math.min(W-PW,px+6);
+  tick++;
+  if(tick%80===0)balls.push(spawnBall());
+  for(let i=balls.length-1;i>=0;i--){
+    balls[i].y+=balls[i].vy;
+    const b=balls[i];
+    if(b.y+BALL_R>=H-PH-20&&b.x>=px&&b.x<=px+PW){
+      balls.splice(i,1);caught++;
+      document.getElementById('caught').textContent=caught;
+      if(caught>=10){end(true);return;}
+    } else if(b.y>H+BALL_R){balls.splice(i,1);}
+  }
+}
+
+function draw(){
+  ctx.fillStyle='#0f172a';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#38bdf8';
+  for(const b of balls){ctx.beginPath();ctx.arc(b.x,b.y,BALL_R,0,Math.PI*2);ctx.fill();}
+  ctx.fillStyle='#a3e635';ctx.fillRect(px,H-PH-20,PW,PH);
+}
+
+function end(win){
+  over=true;
+  const score=win?caught*10:caught*5;
+  document.getElementById('msg').textContent=win?'你赢了！':'时间到！';
+  window.parent.postMessage({type:'GAME_OVER',score},'*');
+}
+
+function loop(ts){
+  const dt=lastT?ts-lastT:0;lastT=ts;
+  update(dt);draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

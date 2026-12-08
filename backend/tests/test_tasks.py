@@ -1,0 +1,477 @@
+"""Integration tests for POST/GET /api/tasks and the generation state machine (S3).
+
+The worker is driven in-process through ``process_task`` with ``MockLLMClient`` so runs
+are repeatable; PostgreSQL (isolated schema) and MinIO are the real Compose services.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import zlib
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+
+from app.config import Settings
+from app.llm.client import MOCK_SPEC_JSON, MOCK_VALID_HTML, MockLLMClient
+from app.main import create_app
+from app.models import Asset, Game, GameVersion, GenerationTask
+from app.storage import create_storage_client
+from app.worker import claim_next_task, process_task
+
+pytestmark = pytest.mark.integration
+
+CAT_PROMPT = "用我的猫图做主角，30 秒内接到 3 条鱼就赢"
+FIVE_MB = 5 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _png(width: int = 2, height: int = 2) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    rows = b"".join(b"\x00" + b"\xff\x80\x00" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+class _FailingLLM:
+    """Simulates a provider timeout on every call."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def generate(self, system: str, prompt: str) -> str:
+        self.calls += 1
+        raise TimeoutError("simulated model timeout")
+
+
+class _LongOutputLLM:
+    """Plans normally, then returns a valid game padded well past the 2000-char summary cap."""
+
+    def generate(self, system: str, prompt: str) -> str:
+        if "planner" in system.lower():
+            return MOCK_SPEC_JSON
+        return "<!-- " + "x" * 3000 + " -->\n" + MOCK_VALID_HTML
+
+
+class _WriteFailingStorage:
+    """Delegates reads to the real MinIO client but fails every upload."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def put_object(self, *args, **kwargs):
+        raise OSError("simulated object storage write failure")
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+@pytest.fixture
+def env(migrated_database):
+    engine, environment = migrated_database
+    # Real MinIO credentials come from the container env; only the DB schema is isolated.
+    settings = Settings(database_url=environment["DATABASE_URL"], debug=True)
+    storage = create_storage_client(settings)
+    factory = sessionmaker(bind=engine)
+    created_prefixes: list[str] = []
+    yield create_app(settings), engine, factory, storage, settings, created_prefixes
+    for prefix in created_prefixes:
+        for obj in storage.list_objects(settings.minio_bucket, prefix=prefix, recursive=True):
+            storage.remove_object(settings.minio_bucket, obj.object_name)
+
+
+def _login(app) -> TestClient:
+    client = TestClient(app)
+    email = f"creator_{uuid4().hex[:8]}@example.test"
+    credentials = {"email": email, "password": "pass123"}
+    assert client.post("/api/auth/register", json=credentials).status_code == 201
+    assert client.post("/api/auth/login", json=credentials).status_code == 200
+    return client
+
+
+def _submit(
+    client: TestClient,
+    prompt: str = CAT_PROMPT,
+    data: bytes | None = None,
+    name: str = "cat.png",
+    mime: str = "image/png",
+):
+    return client.post(
+        "/api/tasks",
+        data={"prompt": prompt},
+        files={"file": (name, data if data is not None else _png(), mime)},
+    )
+
+
+def _run(env, task_id: str, llm, storage=None) -> str:
+    _, _, factory, real_storage, settings, prefixes = env
+    with factory() as db:
+        task = db.get(GenerationTask, UUID(task_id))
+        assert task is not None
+        prefixes.append(f"games/{task.game_id}/")
+        prefixes.append(task.input_asset_key)
+    return process_task(
+        UUID(task_id),
+        session_factory=factory,
+        storage=storage or real_storage,
+        settings=settings,
+        llm=llm,
+    )
+
+
+def _count_tasks(factory) -> int:
+    with factory() as db:
+        return len(db.execute(select(GenerationTask)).scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# App isolation (one process, several apps)
+# ---------------------------------------------------------------------------
+
+
+def test_two_apps_keep_their_own_state(migrated_database):
+    """Regression: create_app used to overwrite module globals, so building a second app
+    repointed the first one's database and settings (tests then hit a dropped schema)."""
+    _, environment = migrated_database
+    first = create_app(Settings(database_url=environment["DATABASE_URL"], minio_bucket="bucket-a"))
+    second = create_app(Settings(database_url=environment["DATABASE_URL"], minio_bucket="bucket-b"))
+    assert first.state.settings.minio_bucket == "bucket-a"
+    assert second.state.settings.minio_bucket == "bucket-b"
+    assert first.state.session_factory is not second.state.session_factory
+
+
+# ---------------------------------------------------------------------------
+# POST /api/tasks guards
+# ---------------------------------------------------------------------------
+
+
+def test_unauthenticated_create_task_returns_401_and_writes_nothing(env):
+    app, _, factory, *_ = env
+    response = _submit(TestClient(app))
+    assert response.status_code == 401
+    assert _count_tasks(factory) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "mime"),
+    [
+        ("notes.txt", b"plain text, not an image", "text/plain"),
+        ("fake.png", b"plain text pretending to be png", "image/png"),
+        ("short-sig.png", PNG_SIGNATURE[:4] + b"rest of a file", "image/png"),
+        ("huge.png", PNG_SIGNATURE + b"\x00" * FIVE_MB, "image/png"),
+    ],
+    ids=["txt", "png-mime-wrong-bytes", "png-prefix-only", "over-5mb"],
+)
+def test_invalid_upload_returns_400_and_writes_nothing(env, name, data, mime):
+    app, _, factory, *_ = env
+    client = _login(app)
+    response = _submit(client, data=data, name=name, mime=mime)
+    assert response.status_code == 400
+    assert _count_tasks(factory) == 0
+
+
+def test_exactly_five_megabytes_is_accepted(env):
+    app, *_ = env
+    client = _login(app)
+    data = PNG_SIGNATURE + b"\x00" * (FIVE_MB - len(PNG_SIGNATURE))
+    assert len(data) == FIVE_MB
+    assert _submit(client, data=data).status_code == 201
+
+
+def test_create_task_stores_inputs_on_the_task_row(env):
+    app, _, factory, storage, settings, prefixes = env
+    client = _login(app)
+    response = _submit(client)
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "pending"
+    assert detail["steps"] == []
+    # Nothing is previewable until packer has produced a draft.
+    assert detail["draft_version_id"] is None
+    assert detail["preview_manifest_url"] is None
+
+    with factory() as db:
+        task = db.get(GenerationTask, UUID(task_id))
+        assert task.prompt == CAT_PROMPT
+        asset = db.execute(
+            select(Asset).where(Asset.storage_key == task.input_asset_key)
+        ).scalar_one()
+        assert asset.storage_key.startswith("assets/") and asset.storage_key.endswith(".png")
+        assert asset.size_bytes == len(_png())
+        # The game row carries no task input, only placeholders.
+        game = db.get(Game, task.game_id)
+        assert game.title == "生成中"
+        assert game.description == ""
+        assert game.cover_key is None
+    prefixes.append(asset.storage_key)
+    assert storage.stat_object(settings.minio_bucket, asset.storage_key).size == len(_png())
+
+
+# ---------------------------------------------------------------------------
+# State machine: success path
+# ---------------------------------------------------------------------------
+
+
+def test_task_succeeds_with_draft_version_and_bundle_in_storage(env):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+
+    assert _run(env, task_id, MockLLMClient(valid=True)) == "succeeded"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "succeeded"
+    assert detail["current_step"] == "packer"
+    assert detail["error_summary"] is None
+    assert [s["step_name"] for s in detail["steps"]] == [
+        "planner",
+        "implementer",
+        "validator",
+        "packer",
+    ]
+    assert detail["steps"][0]["model"] == "mock"
+    assert CAT_PROMPT in detail["steps"][0]["input_summary"]
+    assert detail["steps"][2]["output_summary"] == "PASS"
+    assert all(len(s["input_summary"]) <= 2000 for s in detail["steps"])
+
+    with factory() as db:
+        versions = (
+            db.execute(select(GameVersion).where(GameVersion.game_id == UUID(detail["game_id"])))
+            .scalars()
+            .all()
+        )
+        assert [v.status for v in versions] == ["draft"]
+        manifest_key = versions[0].manifest_key
+        version_id = versions[0].id
+        game = db.get(Game, UUID(detail["game_id"]))
+        assert game.title == "猫接鱼"
+        assert game.description == "方向键控制猫，接到 3 条鱼获胜"
+        assert game.cover_key == manifest_key.replace("manifest.json", "assets/player.png")
+
+    # H3: the task detail carries a preview handle for the Create flow.
+    assert detail["draft_version_id"] == str(version_id)
+    assert detail["preview_manifest_url"].endswith(manifest_key)
+    assert detail["preview_manifest_url"].startswith("http://localhost:9000")
+
+    bucket = settings.minio_bucket
+    manifest = json.loads(storage.get_object(bucket, manifest_key).read())
+    assert manifest["protocol_version"] == "1"
+    assert manifest["entry"] == "index.html"
+    assert manifest["assets"] == ["assets/player.png"]
+    assert manifest["postMessage"] is True
+    prefix = manifest_key.rsplit("/", 1)[0]
+    entry = storage.get_object(bucket, f"{prefix}/index.html").read().decode()
+    assert "window.parent.postMessage" in entry
+    assert storage.get_object(bucket, f"{prefix}/assets/player.png").read() == _png()
+
+
+def test_owner_can_preview_draft_version_but_strangers_cannot(env):
+    app, *_ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+    assert _run(env, task_id, MockLLMClient(valid=True)) == "succeeded"
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    url = f"/api/games/{detail['game_id']}/versions/{detail['draft_version_id']}"
+
+    owner_view = client.get(url)
+    assert owner_view.status_code == 200
+    assert owner_view.json()["status"] == "draft"
+    assert owner_view.json()["manifest_url"] == detail["preview_manifest_url"]
+
+    stranger = _login(app)
+    assert stranger.get(url).status_code == 404
+    assert TestClient(app).get(url).status_code == 401
+
+
+def test_task_detail_keeps_its_version_after_publish(env):
+    """S4: after publishing, the task still points at the version the author previewed."""
+    app, *_ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+    assert _run(env, task_id, MockLLMClient(valid=True)) == "succeeded"
+
+    before = client.get(f"/api/tasks/{task_id}").json()
+    assert before["version_status"] == "draft"
+    assert before["version_id"] == before["draft_version_id"]
+    assert before["preview_manifest_url"] is not None
+
+    assert client.post(f"/api/games/{before['game_id']}/publish").status_code == 200
+
+    after = client.get(f"/api/tasks/{task_id}").json()
+    assert after["version_status"] == "published"
+    assert after["version_id"] == before["version_id"]
+    assert after["preview_manifest_url"] == before["preview_manifest_url"]
+    assert after["draft_version_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# State machine: failure paths
+# ---------------------------------------------------------------------------
+
+
+def _assert_no_version(factory, game_id: str) -> None:
+    with factory() as db:
+        assert (
+            db.execute(select(GameVersion).where(GameVersion.game_id == UUID(game_id)))
+            .scalars()
+            .all()
+            == []
+        )
+
+
+def test_task_fails_after_two_repairs_without_draft_version(env):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+
+    assert _run(env, task_id, MockLLMClient(valid=False)) == "failed"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "failed"
+    assert "postMessage" in detail["error_summary"]
+    assert detail["draft_version_id"] is None
+    names = [s["step_name"] for s in detail["steps"]]
+    assert names == [
+        "planner",
+        "implementer",
+        "validator",
+        "repair",
+        "validator",
+        "repair",
+        "validator",
+    ]
+    validator_outputs = [
+        s["output_summary"] for s in detail["steps"] if s["step_name"] == "validator"
+    ]
+    assert all(o.startswith("FAIL") and "postMessage" in o for o in validator_outputs)
+    _assert_no_version(factory, detail["game_id"])
+    prefix = f"games/{detail['game_id']}/"
+    assert list(storage.list_objects(settings.minio_bucket, prefix=prefix)) == []
+
+
+def test_missing_uploaded_asset_fails_validation(env):
+    """Manifest declares an asset the store no longer has: validator must refuse it."""
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+    with factory() as db:
+        key = db.get(GenerationTask, UUID(task_id)).input_asset_key
+    storage.remove_object(settings.minio_bucket, key)
+
+    assert _run(env, task_id, MockLLMClient(valid=True)) == "failed"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert "missing from storage" in detail["error_summary"]
+    assert [s["step_name"] for s in detail["steps"]].count("validator") == 3
+    _assert_no_version(factory, detail["game_id"])
+
+
+def test_game_that_never_references_the_uploaded_image_fails(env):
+    """Acceptance S3: the uploaded picture must appear in the game, not just the manifest."""
+    app, _, factory, *_ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+    no_cat = MOCK_VALID_HTML.replace("assets/player.png", "nothing-here.png")
+
+    assert _run(env, task_id, MockLLMClient(valid=True, html=no_cat)) == "failed"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert "never references the declared asset" in detail["error_summary"]
+    _assert_no_version(factory, detail["game_id"])
+
+
+def test_packer_upload_failure_writes_no_version_but_records_the_step(env):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+
+    failing_storage = _WriteFailingStorage(storage)
+    assert _run(env, task_id, MockLLMClient(valid=True), storage=failing_storage) == "failed"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "failed"
+    assert "upload failed" in detail["error_summary"]
+    packer_steps = [s for s in detail["steps"] if s["step_name"] == "packer"]
+    assert len(packer_steps) == 1, "a failed packer still records exactly one step"
+    assert packer_steps[0]["output_summary"].startswith("FAILED:")
+    _assert_no_version(factory, detail["game_id"])
+    prefix = f"games/{detail['game_id']}/"
+    assert list(storage.list_objects(settings.minio_bucket, prefix=prefix)) == []
+
+
+def test_long_model_output_is_truncated_in_agent_steps(env):
+    app, *_ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+
+    assert _run(env, task_id, _LongOutputLLM()) == "succeeded"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    implementer = next(s for s in detail["steps"] if s["step_name"] == "implementer")
+    assert len(implementer["output_summary"]) == 2000
+    assert all(len(s["output_summary"]) <= 2000 for s in detail["steps"])
+
+
+def test_model_failure_is_retried_once_then_task_fails(env):
+    app, _, factory, *_ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+    llm = _FailingLLM()
+
+    assert _run(env, task_id, llm) == "failed"
+
+    assert llm.calls == 2
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["current_step"] == "planner"
+    assert "planner" in detail["error_summary"] and "TimeoutError" in detail["error_summary"]
+    assert [s["step_name"] for s in detail["steps"]] == ["planner", "planner"]
+    _assert_no_version(factory, detail["game_id"])
+
+
+# ---------------------------------------------------------------------------
+# Task claiming (worker crash recovery)
+# ---------------------------------------------------------------------------
+
+
+def test_stuck_running_task_is_reclaimed_after_its_lease_expires(env):
+    app, _, factory, *_ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+
+    with factory() as db:
+        task = db.get(GenerationTask, UUID(task_id))
+        task.status = "running"
+        task.updated_at = datetime.now(UTC) - timedelta(minutes=6)
+        db.commit()
+        assert claim_next_task(factory) == task.id
+        # Freshly claimed tasks hold a live lease and are not handed out again.
+        assert claim_next_task(factory) is None
+
+
+# ---------------------------------------------------------------------------
+# GET /api/tasks/:id ownership
+# ---------------------------------------------------------------------------
+
+
+def test_other_user_cannot_view_task(env):
+    app, *_ = env
+    owner = _login(app)
+    task_id = _submit(owner).json()["task_id"]
+    stranger = _login(app)
+    assert stranger.get(f"/api/tasks/{task_id}").status_code == 404
+    assert TestClient(app).get(f"/api/tasks/{task_id}").status_code == 401
+    assert owner.get(f"/api/tasks/{uuid4()}").status_code == 404

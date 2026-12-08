@@ -1,0 +1,8 @@
+{
+  "protocol_version": "1",
+  "entry": "index.html",
+  "title": "点击消色",
+  "hint": "点击格子，消除所有同色相连格，清空全屏获胜",
+  "assets": [],
+  "postMessage": true
+}

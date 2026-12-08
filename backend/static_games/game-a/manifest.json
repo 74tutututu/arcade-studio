@@ -1,0 +1,8 @@
+{
+  "protocol_version": "1",
+  "entry": "index.html",
+  "title": "方块接球",
+  "hint": "← → 方向键移动挡板，接到 10 个球获胜",
+  "assets": [],
+  "postMessage": true
+}
