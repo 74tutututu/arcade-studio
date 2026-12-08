@@ -1,198 +1,666 @@
+This is a complete, self-contained HTML document for the “星海猫猫接鱼” mini-game, using the provided cat sprite and a starry canvas background. It supports both mouse and keyboard controls, runs a 20-second countdown, and reports the final score to the parent window.
+```html
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>猫接鱼</title>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>星海猫猫接鱼</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #0b1220; overflow: hidden; }
-  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #04060f;
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    touch-action: none;
+  }
+  #stage { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding: 14px 16px; gap: 10px; pointer-events: none; z-index: 5;
+  }
+  .pill {
+    background: rgba(12, 20, 45, 0.62);
+    border: 1px solid rgba(140, 190, 255, 0.28);
+    color: #dff0ff;
+    padding: 8px 15px;
+    border-radius: 999px;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+    white-space: nowrap;
+  }
+  .pill .num { color: #8ff2ff; font-variant-numeric: tabular-nums; }
+  #timerPill.warn {
+    color: #ffd08a;
+    border-color: rgba(255, 170, 80, 0.55);
+    box-shadow: 0 0 18px rgba(255, 150, 60, 0.35);
+  }
+  #timerPill.warn .num { color: #ffb45c; }
+
+  #hintWrap {
+    position: fixed; left: 0; right: 0; top: 62px;
+    display: flex; justify-content: center; padding: 0 16px;
+    pointer-events: none; z-index: 5;
+  }
+  #hint {
+    max-width: min(92vw, 760px);
+    text-align: center;
+    color: #b7d3ff;
+    font-size: 13px;
+    line-height: 1.5;
+    background: rgba(8, 14, 32, 0.5);
+    border: 1px solid rgba(120, 170, 255, 0.18);
+    border-radius: 12px;
+    padding: 7px 14px;
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+
+  #overlay {
+    position: fixed; inset: 0; z-index: 20;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(3, 6, 16, 0.72);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    padding: 20px;
+  }
+  #overlay.show { display: flex; }
+  #card {
+    width: min(92vw, 430px);
+    background: linear-gradient(160deg, rgba(22, 32, 66, 0.97), rgba(11, 15, 36, 0.97));
+    border: 1px solid rgba(130, 180, 255, 0.3);
+    border-radius: 20px;
+    padding: 26px 24px 22px;
+    text-align: center;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), 0 0 60px rgba(70, 130, 255, 0.12) inset;
+    animation: pop 0.28s ease-out;
+  }
+  @keyframes pop {
+    from { transform: scale(0.9); opacity: 0; }
+    to { transform: scale(1); opacity: 1; }
+  }
+  #cardTitle {
+    font-size: 22px; font-weight: 800; color: #eaf4ff;
+    margin-bottom: 12px; letter-spacing: 0.5px;
+  }
+  #cardText {
+    font-size: 14.5px; color: #a9c4ea; line-height: 1.7; margin-bottom: 20px;
+  }
+  #restartBtn {
+    border: none; cursor: pointer;
+    padding: 12px 30px; border-radius: 999px;
+    font-size: 15px; font-weight: 800; letter-spacing: 1px;
+    color: #04121e;
+    background: linear-gradient(135deg, #8ff2ff, #7aa8ff 60%, #b48cff);
+    box-shadow: 0 8px 24px rgba(120, 180, 255, 0.35);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+  #restartBtn:hover { transform: translateY(-1px); box-shadow: 0 10px 28px rgba(120, 180, 255, 0.5); }
+  #restartBtn:active { transform: translateY(1px) scale(0.98); }
+  #reKey { margin-top: 12px; font-size: 12px; color: #6f88ad; }
 </style>
 </head>
 <body>
-<canvas id="game"></canvas>
+<div id="stage"><canvas id="game"></canvas></div>
+
+<div id="hud">
+  <div class="pill">🐟 已接 <span class="num" id="count">0</span> / 4</div>
+  <div class="pill" id="timerPill">⏱ <span class="num" id="timer">20.0</span>s</div>
+</div>
+<div id="hintWrap">
+  <div id="hint">用鼠标或方向键移动猫猫，在 20 秒内接到 4 条鱼就赢，漏接的鱼不算数。</div>
+</div>
+
+<div id="overlay">
+  <div id="card">
+    <div id="cardTitle">星海猫猫接鱼</div>
+    <div id="cardText"></div>
+    <button id="restartBtn">再玩一次</button>
+    <div id="reKey">按 R 键也可以重新开始</div>
+  </div>
+</div>
+
 <script>
 (function () {
-  var TARGET = 3;
-  var LIMIT = 30;
+  'use strict';
+
+  /* ---------------- 常量与配置 ---------------- */
+  var TARGET = 4;          // 需要接住的鱼数
+  var TOTAL_TIME = 20;     // 总时长（秒）
+
+  /* ---------------- DOM & 画布 ---------------- */
   var canvas = document.getElementById('game');
   var ctx = canvas.getContext('2d');
-  var W = 480, H = 640, DPR = 1;
+  var countEl = document.getElementById('count');
+  var timerEl = document.getElementById('timer');
+  var timerPill = document.getElementById('timerPill');
+  var overlay = document.getElementById('overlay');
+  var cardTitle = document.getElementById('cardTitle');
+  var cardText = document.getElementById('cardText');
+  var restartBtn = document.getElementById('restartBtn');
 
+  var W = 0, H = 0;
+
+  /* ---------------- 主角图片 ---------------- */
+  var img = new Image();
+  var imgReady = false;
+  img.onload = function () { imgReady = true; sizePlayer(); };
+  img.onerror = function () { imgReady = false; };
+  img.src = 'assets/player.png';
+
+  var player = {
+    x: 0, y: 0, w: 90, h: 90,
+    targetX: 0, vx: 0, inited: false
+  };
+
+  /* ---------------- 游戏状态 ---------------- */
+  var G = {
+    mode: 'playing',   // playing | over
+    timeLeft: TOTAL_TIME,
+    caught: 0,
+    fishes: [],
+    effects: [],
+    spawnTimer: 0.5,
+    ended: false,
+    won: false
+  };
+
+  var stars = [];
+  var nebulas = [];
+  var keys = { left: false, right: false };
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+  /* ---------------- 尺寸 / 背景元素 ---------------- */
   function resize() {
-    DPR = Math.min(2, window.devicePixelRatio || 1);
-    W = canvas.clientWidth || 480;
-    H = canvas.clientHeight || 640;
-    canvas.width = Math.round(W * DPR);
-    canvas.height = Math.round(H * DPR);
-    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = canvas.clientWidth || window.innerWidth;
+    H = canvas.clientHeight || window.innerHeight;
+    canvas.width = Math.max(1, Math.round(W * dpr));
+    canvas.height = Math.max(1, Math.round(H * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    buildBackground();
+    sizePlayer();
   }
+
+  function buildBackground() {
+    stars = [];
+    var n = Math.round((W * H) / 8000);
+    n = clamp(n, 60, 420);
+    for (var i = 0; i < n; i++) {
+      stars.push({
+        x: Math.random(),
+        y: Math.random(),
+        r: rand(0.35, 1.7),
+        a: rand(0.22, 0.95),
+        ph: rand(0, Math.PI * 2),
+        sp: rand(0.4, 1.6)
+      });
+    }
+    nebulas = [];
+    var cols = ['80,120,255', '150,90,255', '60,200,220', '190,80,200', '90,160,255'];
+    for (var j = 0; j < 5; j++) {
+      nebulas.push({
+        x: rand(0.05, 0.95),
+        y: rand(0.05, 0.75),
+        r: rand(0.18, 0.45),
+        c: cols[j % cols.length],
+        a: rand(0.06, 0.15)
+      });
+    }
+  }
+
+  function sizePlayer() {
+    if (!W || !H) return;
+
+    var pw = W * 0.16;
+    pw = clamp(pw, 72, 210);
+    var ph = pw * 0.9;
+    if (imgReady && img.width > 0 && img.height > 0) {
+      ph = pw * (img.height / img.width);
+    }
+    var maxH = H * 0.30;
+    if (ph > maxH) {
+      pw *= maxH / ph;
+      ph = maxH;
+    }
+    player.w = pw;
+    player.h = ph;
+    player.y = H - ph - Math.max(14, H * 0.05);
+
+    if (!player.inited) {
+      player.x = W / 2;
+      player.targetX = W / 2;
+      player.inited = true;
+    } else {
+      var half = player.w / 2;
+      player.x = clamp(player.x, half * 0.85, W - half * 0.85);
+      player.targetX = clamp(player.targetX, half * 0.85, W - half * 0.85);
+    }
+  }
+
+  /* ---------------- 输入 ---------------- */
+  function pointerMove(clientX) {
+    var rect = canvas.getBoundingClientRect();
+    player.targetX = clientX - rect.left;
+  }
+
+  window.addEventListener('pointermove', function (e) {
+    pointerMove(e.clientX);
+  }, { passive: true });
+
+  window.addEventListener('pointerdown', function (e) {
+    pointerMove(e.clientX);
+  }, { passive: true });
+
+  window.addEventListener('touchmove', function (e) {
+    if (e.touches && e.touches.length) {
+      pointerMove(e.touches[0].clientX);
+      e.preventDefault();
+    }
+  }, { passive: false });
+
+  window.addEventListener('keydown', function (e) {
+    var k = e.key;
+    var wasActive = keys.left || keys.right;
+
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
+      if (!wasActive) player.targetX = player.x;
+      keys.left = true;
+      e.preventDefault();
+    } else if (k === 'ArrowRight' || k === 'd' || k === 'D') {
+      if (!wasActive) player.targetX = player.x;
+      keys.right = true;
+      e.preventDefault();
+    } else if (k === 'r' || k === 'R') {
+      if (G.ended) restart();
+    }
+  });
+
+  window.addEventListener('keyup', function (e) {
+    var k = e.key;
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') keys.left = false;
+    if (k === 'ArrowRight' || k === 'd' || k === 'D') keys.right = false;
+  });
+
   window.addEventListener('resize', resize);
-  resize();
 
-  var cat = new Image();
-  var catReady = false;
-  cat.onload = function () { catReady = true; };
-  cat.src = 'assets/player.png';
-
-  var player = { x: W / 2, y: H - 96, r: 34, speed: 430, dir: 0 };
-  var fish = [], caught = 0, elapsed = 0, spawnIn = 0.4, ended = false, last = 0, flash = 0;
-  var hint = '← → 移动，接住 ' + TARGET + ' 条鱼';
-
-  function spawn() {
-    fish.push({
-      x: 40 + Math.random() * Math.max(40, W - 80),
-      y: -24,
-      vy: 105 + Math.random() * 60,
-      size: 15 + Math.random() * 5,
-      phase: Math.random() * 6.28,
-      hue: Math.floor(Math.random() * 40) + 15
+  /* ---------------- 鱼 ---------------- */
+  function spawnFish() {
+    var r = clamp(W * 0.026, 11, 24);
+    var margin = r * 2 + 14;
+    var x = rand(margin, Math.max(margin + 1, W - margin));
+    var speed = rand(72, 180);
+    var hue = [18, 42, 178, 200, 265, 300, 330][Math.floor(Math.random() * 7)] + rand(-10, 10);
+    G.fishes.push({
+      x: x,
+      y: -r * 2.4,
+      r: r,
+      speed: speed,
+      hue: hue,
+      wob: rand(0, Math.PI * 2),
+      wobSp: rand(1.4, 3.0),
+      rot: 0
     });
   }
 
-  function end(won) {
-    if (ended) return;
-    ended = true;
-    // Runtime contract: the host shows the result overlay and offers a replay.
-    window.parent.postMessage({ type: 'GAME_OVER', score: caught, won: won }, '*');
+  function catchFish(index) {
+    var f = G.fishes.splice(index, 1)[0];
+    G.caught++;
+    countEl.textContent = G.caught;
+    G.effects.push({ x: f.x, y: f.y, hue: f.hue, life: 0, dur: 0.6 });
+    if (G.caught >= TARGET) {
+      endGame(true);
+    }
   }
 
-  function step(dt) {
-    if (ended) return;
-    elapsed += dt;
-    spawnIn -= dt;
-    if (spawnIn <= 0) { spawn(); spawnIn = 0.7 + Math.random() * 0.6; }
+  function updateEffects(dt) {
+    for (var i = G.effects.length - 1; i >= 0; i--) {
+      var e = G.effects[i];
+      e.life += dt;
+      e.y -= 26 * dt;
+      if (e.life >= e.dur) G.effects.splice(i, 1);
+    }
+  }
 
-    player.x = Math.max(player.r, Math.min(W - player.r, player.x + player.dir * player.speed * dt));
+  /* ---------------- 主更新 ---------------- */
+  function update(dt) {
+    // 倒计时
+    G.timeLeft -= dt;
+    if (G.timeLeft <= 0) {
+      G.timeLeft = 0;
+      endGame(G.caught >= TARGET);
+      return;
+    }
 
-    for (var i = fish.length - 1; i >= 0; i--) {
-      var f = fish[i];
-      f.y += f.vy * dt;
-      f.phase += dt * 3;
-      if (Math.hypot(f.x - player.x, f.y - player.y) < player.r + f.size * 0.8) {
-        fish.splice(i, 1);
-        caught += 1;
-        flash = 1;
+    // 键盘水平移动
+    var keySpeed = Math.max(460, W * 0.62);
+    if (keys.left) player.targetX -= keySpeed * dt;
+    if (keys.right) player.targetX += keySpeed * dt;
+
+    var half = player.w / 2;
+    var minX = half * 0.85;
+    var maxX = W - half * 0.85;
+    player.targetX = clamp(player.targetX, minX, maxX);
+
+    // 平滑跟随
+    var prevX = player.x;
+    var k = 1 - Math.pow(1e-11, dt);
+    player.x += (player.targetX - player.x) * k;
+    player.x = clamp(player.x, minX, maxX);
+    player.vx = (player.x - prevX) / Math.max(dt, 0.0001);
+
+    // 生成鱼
+    G.spawnTimer -= dt;
+    if (G.spawnTimer <= 0 && G.fishes.length < 16) {
+      spawnFish();
+      G.spawnTimer = rand(0.52, 1.0);
+    }
+
+    // 更新鱼 & 碰撞检测
+    var rx = player.x - player.w * 0.36;
+    var rw = player.w * 0.72;
+    var ry = player.y + player.h * 0.10;
+    var rh = player.h * 0.90;
+
+    for (var i = G.fishes.length - 1; i >= 0; i--) {
+      var f = G.fishes[i];
+      f.y += f.speed * dt;
+      f.wob += dt * f.wobSp;
+      f.rot = Math.sin(f.wob) * 0.26;
+
+      // 圆-矩形碰撞
+      var nx = clamp(f.x, rx, rx + rw);
+      var ny = clamp(f.y, ry, ry + rh);
+      var dx = f.x - nx;
+      var dy = f.y - ny;
+      if (dx * dx + dy * dy < f.r * f.r * 0.92) {
+        catchFish(i);
+        if (G.ended) return;
         continue;
       }
-      if (f.y > H + 40) fish.splice(i, 1);
+
+      // 漏接：穿出屏幕底部
+      if (f.y - f.r > H + 30) {
+        G.fishes.splice(i, 1);
+      }
     }
-
-    if (caught >= TARGET) end(true);
-    else if (elapsed >= LIMIT) end(false);
   }
 
-  function drawFish(f) {
-    ctx.save();
-    ctx.translate(f.x, f.y + Math.sin(f.phase) * 2);
-    ctx.fillStyle = 'hsl(' + f.hue + ', 88%, 60%)';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, f.size * 1.25, f.size * 0.8, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(-f.size * 1.1, 0);
-    ctx.lineTo(-f.size * 2.0, -f.size * 0.75);
-    ctx.lineTo(-f.size * 2.0, f.size * 0.75);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#0b1220';
-    ctx.beginPath();
-    ctx.arc(f.size * 0.55, -f.size * 0.18, f.size * 0.15, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
+  /* ---------------- 绘制 ---------------- */
+  function drawBackground(t) {
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#04060f');
+    g.addColorStop(0.5, '#0a1030');
+    g.addColorStop(1, '#170c2e');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
 
-  function drawCat() {
-    ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(player.x, player.y + player.r * 0.55, player.r * 1.05, player.r * 0.35, 0, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
-    ctx.fill();
-    if (catReady) {
-      ctx.drawImage(cat, player.x - player.r, player.y - player.r, player.r * 2, player.r * 2);
-    } else {
+    var base = Math.max(W, H);
+    for (var i = 0; i < nebulas.length; i++) {
+      var nb = nebulas[i];
+      var cx = nb.x * W;
+      var cy = nb.y * H;
+      var rr = nb.r * base;
+      var rg = ctx.createRadialGradient(cx, cy, 0, cx, cy, rr);
+      rg.addColorStop(0, 'rgba(' + nb.c + ',' + nb.a + ')');
+      rg.addColorStop(1, 'rgba(' + nb.c + ',0)');
+      ctx.fillStyle = rg;
       ctx.beginPath();
-      ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
-      ctx.fillStyle = '#f2a65a';
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.restore();
+
+    for (var k = 0; k < stars.length; k++) {
+      var s = stars[k];
+      var tw = 0.55 + 0.45 * Math.sin(t * s.sp + s.ph);
+      ctx.globalAlpha = s.a * tw;
+      ctx.fillStyle = '#cfe4ff';
+      ctx.beginPath();
+      ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
-  function drawHud() {
-    var left = Math.max(0, Math.ceil(LIMIT - elapsed));
-    ctx.save();
-    ctx.fillStyle = 'rgba(11,18,32,0.72)';
-    ctx.fillRect(0, 0, W, 54);
-    ctx.fillStyle = '#e6edf7';
-    ctx.font = '600 18px system-ui, sans-serif';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('接到 ' + caught + ' / ' + TARGET + ' 条', 16, 27);
-    ctx.fillStyle = left <= 5 ? '#f87171' : '#a3e635';
-    ctx.textAlign = 'right';
-    ctx.fillText(left + ' 秒', W - 16, 27);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = 'rgba(230,237,247,0.7)';
-    ctx.font = '14px system-ui, sans-serif';
-    ctx.fillText(hint, W / 2, H - 18);
-    ctx.restore();
-    if (flash > 0) {
+  function drawFishes() {
+    for (var i = 0; i < G.fishes.length; i++) {
+      var f = G.fishes[i];
+      var r = f.r;
       ctx.save();
-      ctx.globalAlpha = flash * 0.25;
-      ctx.fillStyle = '#a3e635';
-      ctx.fillRect(0, 0, W, H);
+      ctx.translate(f.x, f.y);
+      ctx.rotate(f.rot);
+
+      ctx.shadowColor = 'hsla(' + f.hue + ',95%,65%,0.85)';
+      ctx.shadowBlur = r * 1.1;
+
+      // 尾巴
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.70, 0);
+      ctx.lineTo(-r * 1.55, -r * 0.72);
+      ctx.lineTo(-r * 1.32, 0);
+      ctx.lineTo(-r * 1.55, r * 0.72);
+      ctx.closePath();
+      ctx.fillStyle = 'hsl(' + f.hue + ',88%,56%)';
+      ctx.fill();
+
+      // 身体
+      var bg = ctx.createLinearGradient(-r, -r * 0.6, r, r * 0.6);
+      bg.addColorStop(0, 'hsl(' + f.hue + ',96%,74%)');
+      bg.addColorStop(1, 'hsl(' + (f.hue + 26) + ',88%,52%)');
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r, r * 0.64, 0, 0, Math.PI * 2);
+      ctx.fillStyle = bg;
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
+
+      // 鳍纹
+      ctx.beginPath();
+      ctx.ellipse(0, -r * 0.04, r * 0.74, r * 0.40, 0, Math.PI * 0.12, Math.PI * 0.88);
+      ctx.strokeStyle = 'hsla(' + f.hue + ',96%,90%,0.72)';
+      ctx.lineWidth = Math.max(1, r * 0.1);
+      ctx.stroke();
+
+      // 眼睛
+      ctx.beginPath();
+      ctx.arc(r * 0.42, -r * 0.16, r * 0.15, 0, Math.PI * 2);
+      ctx.fillStyle = '#0a1230';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(r * 0.47, -r * 0.21, r * 0.055, 0, Math.PI * 2);
+      ctx.fillStyle = '#eaf6ff';
+      ctx.fill();
+
       ctx.restore();
-      flash = Math.max(0, flash - 0.06);
     }
   }
 
-  function drawEnd() {
+  function drawEffects() {
+    for (var i = 0; i < G.effects.length; i++) {
+      var e = G.effects[i];
+      var p = e.life / e.dur;
+      var rad = 12 + p * 62;
+      ctx.beginPath();
+      ctx.arc(e.x, e.y, rad, 0, Math.PI * 2);
+      ctx.strokeStyle = 'hsla(' + e.hue + ',100%,72%,' + (1 - p) + ')';
+      ctx.lineWidth = 4 * (1 - p) + 1;
+      ctx.stroke();
+
+      ctx.globalAlpha = 1 - p;
+      ctx.fillStyle = '#b8f6ff';
+      ctx.font = 'bold ' + Math.round(16 + 8 * (1 - p)) + 'px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('+1', e.x, e.y - 20 - p * 26);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawFallbackCat() {
+    var w = player.w, h = player.h;
+    var r = Math.min(w, h) * 0.38;
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.9, -r * 0.5);
+    ctx.lineTo(-r * 0.55, -r * 1.25);
+    ctx.lineTo(-r * 0.1, -r * 0.75);
+    ctx.lineTo(r * 0.1, -r * 0.75);
+    ctx.lineTo(r * 0.55, -r * 1.25);
+    ctx.lineTo(r * 0.9, -r * 0.5);
+    ctx.closePath();
+    ctx.fillStyle = '#9fd0ff';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fillStyle = '#cfe6ff';
+    ctx.fill();
+    ctx.fillStyle = '#12203f';
+    ctx.beginPath(); ctx.arc(-r * 0.33, -r * 0.1, r * 0.13, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r * 0.33, -r * 0.1, r * 0.13, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function drawPlayer(t) {
+    var bob = Math.sin(t * 3.2) * Math.max(2, player.h * 0.018);
+    var cx = player.x;
+    var cy = player.y + player.h * 0.5 + bob;
+
+    // 地面光晕
+    var gy = player.y + player.h + 8;
+    var rg = ctx.createRadialGradient(cx, gy, 0, cx, gy, player.w * 0.62);
+    rg.addColorStop(0, 'rgba(120,200,255,0.24)');
+    rg.addColorStop(1, 'rgba(120,200,255,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.ellipse(cx, gy, player.w * 0.62, player.w * 0.17, 0, 0, Math.PI * 2);
+    ctx.fill();
+
     ctx.save();
-    ctx.fillStyle = 'rgba(8,12,22,0.82)';
-    ctx.fillRect(0, 0, W, H);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = caught >= TARGET ? '#a3e635' : '#f87171';
-    ctx.font = '700 34px system-ui, sans-serif';
-    ctx.fillText(caught >= TARGET ? '时间到之前就接够了！' : '时间到，没接够', W / 2, H / 2 - 12);
-    ctx.fillStyle = '#e6edf7';
-    ctx.font = '600 22px system-ui, sans-serif';
-    ctx.fillText('接到 ' + caught + ' / ' + TARGET + ' 条', W / 2, H / 2 + 34);
+    ctx.translate(cx, cy);
+    var tilt = clamp(player.vx / 1500, -1, 1) * 0.20;
+    ctx.rotate(tilt);
+    var sq = 1 - Math.min(0.10, Math.abs(tilt) * 0.40);
+    ctx.scale(1 / sq, sq);
+
+    if (imgReady && img.width > 0) {
+      ctx.drawImage(img, -player.w / 2, -player.h / 2, player.w, player.h);
+    } else {
+      drawFallbackCat();
+    }
     ctx.restore();
   }
 
+  function render(t) {
+    drawBackground(t);
+    drawFishes();
+    drawEffects();
+    drawPlayer(t);
+  }
+
+  /* ---------------- HUD ---------------- */
+  function updateHUD() {
+    countEl.textContent = G.caught;
+    timerEl.textContent = G.timeLeft.toFixed(1);
+    if (G.timeLeft <= 5) timerPill.classList.add('warn');
+    else timerPill.classList.remove('warn');
+  }
+
+  /* ---------------- 结束 / 重开 ---------------- */
+  function endGame(won) {
+    if (G.ended) return;
+    G.ended = true;
+    G.mode = 'over';
+    G.won = !!won;
+
+    overlay.classList.add('show');
+    if (won) {
+      var used = (TOTAL_TIME - G.timeLeft).toFixed(1);
+      cardTitle.textContent = '🎉 接满 4 条鱼，胜利！';
+      cardText.innerHTML = '用时 <b style="color:#8ff2ff">' + used + '</b> 秒，共接到 <b style="color:#8ff2ff">' +
+        G.caught + '</b> 条鱼。<br>猫猫今天也吃饱啦～';
+    } else {
+      cardTitle.textContent = '⏰ 时间到！接到 ' + G.caught + ' 条鱼';
+      cardText.innerHTML = '本局共接到 <b style="color:#8ff2ff">' + G.caught +
+        '</b> 条鱼，还差 <b style="color:#ffb45c">' + (TARGET - G.caught) + '</b> 条就赢了。';
+    }
+
+    try {
+      window.parent.postMessage({ type: 'GAME_OVER', score: G.caught, won: !!won }, '*');
+    } catch (err) { /* ignore */ }
+  }
+
+  function restart() {
+    G.mode = 'playing';
+    G.timeLeft = TOTAL_TIME;
+    G.caught = 0;
+    G.fishes.length = 0;
+    G.effects.length = 0;
+    G.spawnTimer = 0.5;
+    G.ended = false;
+    G.won = false;
+
+    overlay.classList.remove('show');
+    player.inited = false;
+    sizePlayer();
+    player.x = W / 2;
+    player.targetX = W / 2;
+    player.vx = 0;
+    keys.left = false;
+    keys.right = false;
+
+    updateHUD();
+  }
+
+  restartBtn.addEventListener('click', function (e) {
+    e.preventDefault();
+    restart();
+  });
+
+  /* ---------------- 主循环 ---------------- */
+  var lastT = 0;
+
   function frame(now) {
-    if (!last) last = now;
-    var dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    step(dt);
-    ctx.clearRect(0, 0, W, H);
-    var sky = ctx.createLinearGradient(0, 0, 0, H);
-    sky.addColorStop(0, '#0f1e33');
-    sky.addColorStop(1, '#1b2a45');
-    ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, W, H);
-    for (var i = 0; i < fish.length; i++) drawFish(fish[i]);
-    drawCat();
-    drawHud();
-    if (ended) drawEnd();
+    if (!lastT) lastT = now;
+    var dt = (now - lastT) / 1000;
+    lastT = now;
+    if (dt > 0.05) dt = 0.05;
+    if (dt < 0) dt = 0;
+
+    if (G.mode === 'playing') {
+      update(dt);
+      updateHUD();
+    }
+    updateEffects(dt);
+    render(now / 1000);
+
     requestAnimationFrame(frame);
   }
 
-  var keys = { ArrowLeft: -1, a: -1, A: -1, ArrowRight: 1, d: 1, D: 1 };
-  document.addEventListener('keydown', function (e) {
-    if (e.key in keys) { player.dir = keys[e.key]; e.preventDefault(); }
-  });
-  document.addEventListener('keyup', function (e) {
-    if (e.key in keys) { player.dir = 0; }
-  });
-  canvas.addEventListener('pointermove', function (e) {
-    var rect = canvas.getBoundingClientRect();
-    player.x = Math.max(player.r, Math.min(W - player.r, e.clientX - rect.left));
-  });
-
-  player.x = W / 2;
+  /* ---------------- 启动 ---------------- */
+  resize();
+  updateHUD();
   requestAnimationFrame(frame);
+
 })();
 </script>
 </body>
 </html>
+```
+### Gameplay & Visual Feedback
+
+Here's how the game plays and what you'll see.
+
+- **Movement & Input:** The cat follows your mouse or touch horizontally and also responds to the left/right arrow keys (and A/D keys). The movement has a smooth, damped follow with a slight tilt based on speed, giving it a lively feel.
+- **Falling Fish & Catching:** Fish spawn at random horizontal positions with varying speeds and gentle wobble. You catch them by moving the cat under them; each catch triggers a glowing ring plus a “+1” effect, and the counter updates immediately.
+- **Timer, Win/Lose & Restart:** The 20-second countdown is shown in the top-right pill. Reaching 4 fish wins instantly; if time runs out first, you lose unless you already have 4. The game reports the result to the parent window via `postMessage`, and you can restart with the button or the R key.
+- **Starfield Background:** The background is built from a dark gradient, soft nebula glows, and twinkling stars, all drawn on the canvas. The player sprite is scaled to fit the canvas width without stretching.
+---
+
+**Optimization Tip:** You can adjust `TARGET` (currently 4) and `TOTAL_TIME` (currently 20) at the top of the script to change the win condition and round length. Fish spawn rate and falling speed are controlled in `spawnFish()` — the `G.spawnTimer` reset values in `update()` and the random `speed` range inside `spawnFish()` are good places to start balancing difficulty.

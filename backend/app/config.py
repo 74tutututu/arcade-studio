@@ -14,5 +14,6 @@ class Settings(BaseSettings):
     web_origin: str
     llm_model: str
     llm_api_key: SecretStr
+    llm_base_url: str | None = None  # OpenAI-compatible base URL; None = use OpenAI default
     session_secret: SecretStr
     debug: bool = False

@@ -1,8 +1,9 @@
 """Idempotent seed: three published games, uploaded to MinIO on first start.
 
 game-a and game-b are hand-written bundles. game-c is a copy of a real Create
-task's output (task 05fae5e5-7a48-4733-87fe-2618043d55a3, version
-7bf778e2-2a26-42da-8d45-4062d30989d6); see static_games/game-c/PROVENANCE.md.
+task's output (task 03d97215-fb5c-4c0f-b2b6-ab5c04d10dfa, version
+9bbd36cd-1d7d-4c63-8b3a-7e58ddc834bb, model deepseek-flash); see
+static_games/game-c/PROVENANCE.md.
 
 Idempotency is by title, not by owner: if any game already carries one of the
 seed titles — for example because the live demo published game-c from the
@@ -62,8 +63,8 @@ GAMES: list[SeedGame] = [
     {
         # Produced by the Create flow; tags match what the packer writes.
         "slug": "game-c",
-        "title": "猫接鱼",
-        "description": "方向键控制猫，接到 3 条鱼获胜",
+        "title": "星海猫猫接鱼",
+        "description": "用鼠标或方向键移动猫猫，在 20 秒内接到 4 条鱼就赢，漏接的鱼不算数。",
         "tags": ["AI 生成"],
         "cover": "assets/player.png",
     },

@@ -1,4 +1,5 @@
 .env
+/key.txt
 .env.*
 !.env.example
 node_modules/

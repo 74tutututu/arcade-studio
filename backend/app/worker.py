@@ -67,7 +67,11 @@ def build_llm_client(settings: Settings) -> LLMClient:
     if os.environ.get("LLM_MOCK", "").strip() == "1":
         logger.info("LLM_MOCK=1: using MockLLMClient")
         return MockLLMClient(valid=True)
-    return OpenAIClient(api_key=settings.llm_api_key.get_secret_value(), model=settings.llm_model)
+    return OpenAIClient(
+        api_key=settings.llm_api_key.get_secret_value(),
+        model=settings.llm_model,
+        base_url=settings.llm_base_url,
+    )
 
 
 # ---------------------------------------------------------------------------

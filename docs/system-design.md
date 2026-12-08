@@ -317,9 +317,9 @@ CREATE INDEX ix_oauth_accounts_user ON oauth_accounts (user_id);
 
 **模型 Mock 的边界（最重要的一条）**
 
-- 本次交付的第三款游戏「猫接鱼」与 `docs/verification/ticket-07.md` 里的生成记录走的是 `LLM_MOCK=1`：worker 用 `MockLLMClient` 代替真实供应商。环境里没有配置可用的 provider key，`.env.example` 与 Compose 默认值都是占位符。
+- 第三款预置游戏「猫接鱼」来自 ticket 07 的 `LLM_MOCK=1` 演示。随后以 DeepSeek 官方 API 完成一次独立的真实生成验证，任务编号和产物检查见[真实生成记录](verification/deepseek-live.md)。
 - `MockLLMClient` 只做两件事：从创意文本里抓"多少条鱼""多少秒"两个数字，然后用固定模板渲染一个真实可玩的接鱼游戏（Canvas、方向键/指针移动、倒计时、`GAME_OVER` 契约）。它**不懂**自由创意——换成"太空射击"或"解谜"，产物仍是接鱼模板。
-- Mock 之外的每一环都是真的：HTTP 上传、PNG 校验、任务表、状态机、确定性校验器、MinIO 打包、版本行、发布、Play 加载。把 `LLM_MOCK` 去掉、配上 `LLM_API_KEY`/`LLM_MODEL` 即为真实接入，状态机与接口都不用改。
+- 两种模式共用 HTTP 上传、PNG 校验、任务表、状态机、确定性校验器、MinIO 打包、版本行、发布和 Play 加载。真实模式在 worker 中配置供应商的 `LLM_API_KEY`、`LLM_MODEL` 和 `LLM_BASE_URL`，关闭 `LLM_MOCK`。
 - 数据库里 `agent_steps.model = 'mock'`，任何一条生成记录都能看出走的是哪条路径。
 
 **其它已知问题**

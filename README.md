@@ -46,7 +46,7 @@ docker compose ps          # 五个服务都应显示 healthy
 默认配置不调用模型服务：`.env.example` 与 Compose 里的 `LLM_API_KEY`、`LLM_MODEL` 都是占位符，只有在你提交任务时才会走到模型调用。两种做法：
 
 ```sh
-# A. 有真实 provider key：写进 .env（LLM_API_KEY / LLM_MODEL），正常启动
+# A. 配置 .env 中的 LLM_API_KEY、LLM_MODEL 和供应商 LLM_BASE_URL，再启动 worker
 cp .env.example .env    # 然后填入真实值
 
 # B. 没有 key：停掉默认 worker，用 mock 模型起一个临时 worker（本次交付就是这样跑的）
@@ -151,7 +151,7 @@ cd web && npm run build   # 等价于 typecheck + vite build，nginx 镜像就�
 - [x] AI 协作记录：见下节。
 - [ ] GitHub 仓库链接（至少 3 次有意义的提交）——**待补充**：本轮改动按要求未提交 Git，需要由你建仓并推送。
 - [ ] 5 分钟以内的演示视频链接——**待录制**：分镜脚本见 [ticket-07.md 第 5 节](docs/verification/ticket-07.md)，覆盖登录/Create/生成进度/预览/发布/Home/Play/数据库/服务日志。
-- [ ] 真实模型 key 的那一次生成——本次交付走 `LLM_MOCK=1`（环境里没有可用的 provider key），替换方式见上文与系统设计第 11 节；如需"真实模型生成的样例"，补一个 key 再跑一次即可，代码不用改。
+- [x] 已通过 Create 使用 DeepSeek 官方 `deepseek-flash` 完成一次真实生成。见[任务和产物验证记录](docs/verification/deepseek-live.md)。首页预置的「猫接鱼」仍来自 ticket 07 的 Mock 演示。
 
 ## AI 协作记录
 

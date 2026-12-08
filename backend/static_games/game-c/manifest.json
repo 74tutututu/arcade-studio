@@ -1,8 +1,8 @@
 {
   "protocol_version": "1",
   "entry": "index.html",
-  "title": "猫接鱼",
-  "hint": "方向键控制猫，接到 3 条鱼获胜",
+  "title": "星海猫猫接鱼",
+  "hint": "用鼠标或方向键移动猫猫，在 20 秒内接到 4 条鱼就赢，漏接的鱼不算数。",
   "assets": [
     "assets/player.png"
   ],

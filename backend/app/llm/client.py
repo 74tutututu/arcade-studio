@@ -293,13 +293,18 @@ class LLMClient(Protocol):
 
 
 class OpenAIClient:
-    def __init__(self, api_key: str, model: str) -> None:
+    def __init__(self, api_key: str, model: str, base_url: str | None = None) -> None:
         try:
             from openai import OpenAI
         except ImportError as exc:
             raise ImportError("openai package is required: pip install openai") from exc
         # Retries belong to the state machine (one retry per step), not the SDK.
-        self._client = OpenAI(api_key=api_key, timeout=60, max_retries=0)
+        self._client = OpenAI(
+            api_key=api_key,
+            timeout=60,
+            max_retries=0,
+            **({"base_url": base_url} if base_url else {}),
+        )
         self._model = model
 
     def generate(self, system: str, prompt: str) -> str:
