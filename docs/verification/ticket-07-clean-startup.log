@@ -1,0 +1,34 @@
+# 干净数据卷启动日志：docker compose -p arcade-t07-clean up --build（2026-12-08）
+
+## api
+api-1  | INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+api-1  | INFO  [alembic.runtime.migration] Will assume transactional DDL.
+api-1  | INFO  [alembic.runtime.migration] Running upgrade  -> 0001_initial_schema, Install the seven domain tables from ticket 01.
+api-1  | INFO  [alembic.runtime.migration] Running upgrade 0001_initial_schema -> 0002_task_inputs, Store generation task inputs on the task row.
+api-1  | INFO  [__main__] Database migrations complete
+api-1  | INFO  [__main__] Object storage bucket ready
+api-1  | INFO  [app.seed] Uploaded cover.svg → games/game-a/assets/cover.svg
+api-1  | INFO  [app.seed] Uploaded index.html → games/game-a/index.html
+api-1  | INFO  [app.seed] Uploaded manifest.json → games/game-a/manifest.json
+api-1  | INFO  [app.seed] Seeded game '方块接球' (published)
+api-1  | INFO  [app.seed] Uploaded cover.svg → games/game-b/assets/cover.svg
+api-1  | INFO  [app.seed] Uploaded index.html → games/game-b/index.html
+api-1  | INFO  [app.seed] Uploaded manifest.json → games/game-b/manifest.json
+api-1  | INFO  [app.seed] Seeded game '点击消色' (published)
+api-1  | INFO  [app.seed] Uploaded player.png → games/game-c/assets/player.png
+api-1  | INFO  [app.seed] Uploaded index.html → games/game-c/index.html
+api-1  | INFO  [app.seed] Uploaded manifest.json → games/game-c/manifest.json
+api-1  | INFO  [app.seed] Seeded game '猫接鱼' (published)
+api-1  | INFO  [app.seed] Seed complete: 3 new game(s), 3 total
+api-1  | INFO  [__main__] Seed complete
+api-1  | INFO:     Started server process [7]
+api-1  | INFO:     Waiting for application startup.
+api-1  | INFO:     Application startup complete.
+api-1  | INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+api-1  | INFO:     127.0.0.1:60524 - "GET /api/health HTTP/1.1" 200 OK
+api-1  | INFO:     127.0.0.1:34102 - "GET /api/health HTTP/1.1" 200 OK
+api-1  | INFO:     127.0.0.1:37190 - "GET /api/health HTTP/1.1" 200 OK
+api-1  | INFO:     127.0.0.1:46724 - "GET /api/health HTTP/1.1" 200 OK
+
+## worker
+worker-1  | INFO:__main__:Worker started; polling every 2s
