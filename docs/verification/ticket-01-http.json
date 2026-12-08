@@ -1,0 +1,9 @@
+{
+    "checked_at":  "2026-12-08T01:45:57.7388272+08:00",
+    "api_status":  200,
+    "api_body":  "{\"status\":\"ok\"}",
+    "web_proxy_status":  200,
+    "web_proxy_body":  "{\"status\":\"ok\"}",
+    "web_page_status":  200,
+    "web_page_title_present":  true
+}

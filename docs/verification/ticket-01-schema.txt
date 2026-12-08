@@ -1,0 +1,12 @@
+    table_name    |                                       columns                                        
+------------------+--------------------------------------------------------------------------------------
+ agent_steps      | id, task_id, step_name, model, input_summary, output_summary, created_at
+ alembic_version  | version_num
+ assets           | id, user_id, storage_key, mime_type, size_bytes, created_at
+ game_versions    | id, game_id, manifest_key, status, created_at
+ games            | id, owner_id, title, description, tags, cover_key, created_at
+ generation_tasks | id, game_id, creator_id, status, current_step, error_summary, created_at, updated_at
+ sessions         | id, user_id, expires_at
+ users            | id, email, hashed_password, created_at
+(8 rows)
+

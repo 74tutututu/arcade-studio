@@ -5,3 +5,10 @@ node_modules/
 dist/
 __pycache__/
 .venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.pyc
+*.egg-info/
+*.tsbuildinfo
+build/
