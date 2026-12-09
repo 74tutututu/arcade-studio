@@ -24,6 +24,8 @@ interface GameFrameProps {
   onManifest?: (manifest: GameManifest) => void;
   /** Bump this value to re-fetch the manifest and remount the iframe. */
   reloadToken?: number;
+  /** Replay control that may hand its focus to the new frame once loaded. */
+  focusFrom?: HTMLElement | null;
   className?: string;
 }
 
@@ -70,10 +72,12 @@ export function GameFrame({
   onGameOver,
   onManifest,
   reloadToken = 0,
+  focusFrom,
   className = 'h-full w-full',
 }: GameFrameProps) {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const loadedFrameRef = useRef<HTMLIFrameElement>(null);
   const readyRef = useRef(false);
   // Keep the latest callbacks in refs so the message listener and the loader
   // never need to re-subscribe when a parent re-renders.
@@ -147,6 +151,14 @@ export function GameFrame({
       sandbox="allow-scripts"
       src={phase.entryUrl}
       title={phase.manifest.title}
+      onLoad={({ currentTarget: frame }) => {
+        if (frame !== iframeRef.current || frame === loadedFrameRef.current) return;
+        loadedFrameRef.current = frame;
+        const active = frame.ownerDocument.activeElement;
+        if (active === frame.ownerDocument.body || active === focusFrom) {
+          frame.focus({ preventScroll: true });
+        }
+      }}
       className={`border-0 bg-stone-900 ${className}`}
     />
   );

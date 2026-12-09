@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { GameFrame } from '../components/GameFrame';
 import {
@@ -54,7 +54,10 @@ function TaskDetail() {
   const [error, setError] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [score, setScore] = useState<number | null>(null);
-  const [reloadToken, setReloadToken] = useState(0);
+  const [replay, setReplay] = useState<{ token: number; control: HTMLElement | null }>({
+    token: 0,
+    control: null,
+  });
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
 
@@ -145,9 +148,10 @@ function TaskDetail() {
     }
   };
 
-  const replayPreview = () => {
+  const replayPreview = (event: MouseEvent<HTMLButtonElement>) => {
+    const control = event.currentTarget;
     setScore(null);
-    setReloadToken((n) => n + 1);
+    setReplay(({ token }) => ({ token: token + 1, control }));
   };
 
   return (
@@ -285,7 +289,8 @@ function TaskDetail() {
                   <GameFrame
                     manifestUrl={task.preview_manifest_url}
                     onGameOver={setScore}
-                    reloadToken={reloadToken}
+                    reloadToken={replay.token}
+                    focusFrom={replay.control}
                     className="h-full w-full"
                   />
                   {score !== null && (

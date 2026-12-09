@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GameFrame } from './GameFrame';
 import { jsonResponse, manifestFixture, manifestUrlFixture } from '../test-utils';
@@ -15,6 +15,79 @@ afterEach(() => {
 });
 
 describe('GameFrame', () => {
+  it('focuses the game after each frame loads, without reclaiming focus on later loads', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(manifestFixture)));
+    const { rerender } = render(
+      <>
+        <button>返回首页</button>
+        <GameFrame manifestUrl={manifestUrlFixture} reloadToken={0} />
+      </>,
+    );
+    const firstFrame = await screen.findByTitle('猫接鱼');
+    fireEvent.load(firstFrame);
+    expect(document.activeElement).toBe(firstFrame);
+
+    const home = screen.getByRole('button', { name: '返回首页' });
+    home.focus();
+    fireEvent.load(firstFrame);
+    expect(document.activeElement).toBe(home);
+    home.blur();
+    fireEvent.load(firstFrame);
+    expect(document.activeElement).toBe(document.body);
+
+    rerender(
+      <>
+        <button>返回首页</button>
+        <GameFrame manifestUrl={manifestUrlFixture} reloadToken={1} />
+      </>,
+    );
+    const secondFrame = await screen.findByTitle('猫接鱼');
+    expect(secondFrame).not.toBe(firstFrame);
+    fireEvent.load(secondFrame);
+    expect(document.activeElement).toBe(secondFrame);
+  });
+
+  it('preserves focus moved to a page control while the game is loading', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(manifestFixture)));
+    render(
+      <>
+        <button>发布</button>
+        <GameFrame manifestUrl={manifestUrlFixture} />
+      </>,
+    );
+    const publish = screen.getByRole('button', { name: '发布' });
+    publish.focus();
+    const iframe = await screen.findByTitle('猫接鱼');
+    fireEvent.load(iframe);
+    expect(document.activeElement).toBe(publish);
+  });
+
+  it('takes focus from the replay control only if it still has focus', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(manifestFixture)));
+    render(
+      <>
+        <button>重新开始</button>
+        <button>发布</button>
+      </>,
+    );
+    const replay = screen.getByRole('button', { name: '重新开始' });
+    const publish = screen.getByRole('button', { name: '发布' });
+    replay.focus();
+    const { rerender } = render(
+      <GameFrame manifestUrl={manifestUrlFixture} reloadToken={1} focusFrom={replay} />,
+    );
+    const firstFrame = await screen.findByTitle('猫接鱼');
+    fireEvent.load(firstFrame);
+    expect(document.activeElement).toBe(firstFrame);
+
+    replay.focus();
+    rerender(<GameFrame manifestUrl={manifestUrlFixture} reloadToken={2} focusFrom={replay} />);
+    publish.focus();
+    const secondFrame = await screen.findByTitle('猫接鱼');
+    fireEvent.load(secondFrame);
+    expect(document.activeElement).toBe(publish);
+  });
+
   it('accepts GAME_OVER only from its own frame with an opaque origin', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(manifestFixture)));
     const onGameOver = vi.fn();
