@@ -20,6 +20,7 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
+from app import asset_processing
 from app.config import Settings
 from app.llm.client import MOCK_SPEC_JSON, MOCK_VALID_HTML, MockLLMClient
 from app.main import create_app
@@ -34,11 +35,12 @@ FIVE_MB = 5 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def _png(width: int = 2, height: int = 2, white_border: int = 0) -> bytes:
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        body = kind + data
-        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    body = kind + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
+
+def _png(width: int = 2, height: int = 2, white_border: int = 0) -> bytes:
     white = b"\xff\xff\xff"
     rows = b"".join(
         b"\x00"
@@ -53,9 +55,9 @@ def _png(width: int = 2, height: int = 2, white_border: int = 0) -> bytes:
     )
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(rows))
-        + chunk(b"IEND", b"")
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(rows))
+        + _png_chunk(b"IEND", b"")
     )
 
 
@@ -150,6 +152,15 @@ def _count_tasks(factory) -> int:
         return len(db.execute(select(GenerationTask)).scalars().all())
 
 
+def _read_object(storage, bucket, key) -> bytes:
+    response = storage.get_object(bucket, key)
+    try:
+        return response.read()
+    finally:
+        response.close()
+        response.release_conn()
+
+
 # ---------------------------------------------------------------------------
 # App isolation (one process, several apps)
 # ---------------------------------------------------------------------------
@@ -193,15 +204,86 @@ def test_invalid_upload_returns_400_and_writes_nothing(env, name, data, mime):
     client = _login(app)
     response = _submit(client, data=data, name=name, mime=mime)
     assert response.status_code == 400
+    assert name in response.json()["detail"]
     assert _count_tasks(factory) == 0
 
 
-def test_exactly_five_megabytes_is_accepted(env):
-    app, *_ = env
+@pytest.mark.parametrize("invalid_kind", ["corrupt-jpeg", "wrong-suffix", "animated-webp"])
+def test_invalid_image_can_be_replaced_before_creating_a_task(env, invalid_kind):
+    app, _, factory, _, _, prefixes = env
     client = _login(app)
-    data = PNG_SIGNATURE + b"\x00" * (FIVE_MB - len(PNG_SIGNATURE))
+    stream = BytesIO()
+    if invalid_kind == "corrupt-jpeg":
+        Image.new("RGB", (32, 16), "red").save(stream, format="JPEG")
+        invalid = stream.getvalue()[:-25]
+        name, mime = "damaged.jpeg", "image/jpeg"
+    elif invalid_kind == "wrong-suffix":
+        invalid = _png()
+        name, mime = "fake.jpg", "image/jpeg"
+    else:
+        red = Image.new("RGB", (8, 8), "red")
+        blue = Image.new("RGB", (8, 8), "blue")
+        red.save(stream, format="WEBP", save_all=True, append_images=[blue], duration=100)
+        invalid = stream.getvalue()
+        name, mime = "animation.webp", "image/webp"
+
+    response = _submit(client, data=invalid, name=name, mime=mime)
+    assert response.status_code == 400
+    assert name in response.json()["detail"]
+    assert _count_tasks(factory) == 0
+
+    replacement = _submit(client)
+    assert replacement.status_code == 201
+    assert _count_tasks(factory) == 1
+    with factory() as db:
+        prefixes.append(db.get(GenerationTask, UUID(replacement.json()["task_id"])).input_asset_key)
+
+
+def test_exactly_five_megabytes_is_accepted(env):
+    app, _, factory, _, _, prefixes = env
+    client = _login(app)
+    original = _png()
+    extra = b"tEXtpadding\x00" + b"a" * (FIVE_MB - len(original) - 20)
+    chunk = struct.pack(">I", len(extra) - 4) + extra + struct.pack(">I", zlib.crc32(extra))
+    data = original[:-12] + chunk + original[-12:]
     assert len(data) == FIVE_MB
-    assert _submit(client, data=data).status_code == 201
+    response = _submit(client, data=data)
+    assert response.status_code == 201
+    with factory() as db:
+        prefixes.append(db.get(GenerationTask, UUID(response.json()["task_id"])).input_asset_key)
+
+
+@pytest.mark.parametrize("kind", ["valid", "corrupt-second-frame", "over-pixel-budget"])
+def test_apng_upload_validates_each_frame_within_a_pixel_budget(env, monkeypatch, kind):
+    app, _, factory, storage, settings, prefixes = env
+    first = Image.new("RGB", (16, 16), "red")
+    second = Image.new("RGB", first.size, "blue")
+    stream = BytesIO()
+    first.save(stream, format="PNG", save_all=True, append_images=[second], duration=100)
+    data = stream.getvalue()
+    if kind == "corrupt-second-frame":
+        # Keep valid chunk CRCs and sequence numbers so only pixel decoding fails.
+        offset = data.index(b"fdAT") - 4
+        size = struct.unpack_from(">I", data, offset)[0]
+        sequence = data[offset + 8 : offset + 12]
+        broken_chunk = _png_chunk(b"fdAT", sequence + b"broken image data")
+        data = data[:offset] + broken_chunk + data[offset + size + 12 :]
+    elif kind == "over-pixel-budget":
+        # Each frame fits individually, while their combined canvas area exceeds the budget.
+        monkeypatch.setattr(asset_processing, "_MAX_ANIMATION_PIXELS", 511)
+
+    response = _submit(_login(app), data=data, name="animation.png")
+    if kind != "valid":
+        assert response.status_code == 400
+        assert "animation.png" in response.json()["detail"]
+        assert _count_tasks(factory) == 0
+        return
+
+    assert response.status_code == 201
+    with factory() as db:
+        key = db.get(GenerationTask, UUID(response.json()["task_id"])).input_asset_key
+    prefixes.append(key)
+    assert _read_object(storage, settings.minio_bucket, key) == data
 
 
 def test_create_task_stores_inputs_on_the_task_row(env):
@@ -238,6 +320,141 @@ def test_create_task_stores_inputs_on_the_task_row(env):
 # ---------------------------------------------------------------------------
 # State machine: success path
 # ---------------------------------------------------------------------------
+
+
+def test_jpeg_upload_retains_original_and_corrects_orientation_in_the_game_bundle(env):
+    app, _, factory, storage, settings, _ = env
+    settings.llm_vision = True
+    image = Image.new("RGB", (32, 16), "blue")
+    image.paste("red", (0, 0, 16, 16))
+    exif = image.getexif()
+    exif[274] = 6
+    stream = BytesIO()
+    image.save(stream, format="JPEG", exif=exif, quality=95)
+    original = stream.getvalue()
+    model_images = []
+
+    class ObservingModel(MockLLMClient):
+        def generate(self, system, prompt, *, image_url=None):
+            assert image_url.startswith("data:image/png;base64,")
+            model_images.append(base64.b64decode(image_url.split(",", 1)[1]))
+            return super().generate(system, prompt, image_url=image_url)
+
+    client = _login(app)
+    response = _submit(client, data=original, name="cat.jpeg", mime="image/jpeg")
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert _run(env, task_id, ObservingModel(valid=True)) == "succeeded"
+
+    with factory() as db:
+        task = db.get(GenerationTask, UUID(task_id))
+        asset = db.scalar(select(Asset).where(Asset.storage_key == task.input_asset_key))
+        assert asset.mime_type == "image/jpeg"
+        assert asset.storage_key.endswith(".jpg")
+        original_key = asset.storage_key
+    bucket = settings.minio_bucket
+    assert storage.stat_object(bucket, original_key).content_type == "image/jpeg"
+    assert _read_object(storage, bucket, original_key) == original
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "succeeded"
+    manifest_key = detail["preview_manifest_url"].split(f"/{bucket}/", 1)[1]
+    prefix = manifest_key.rsplit("/", 1)[0]
+    manifest = json.loads(_read_object(storage, bucket, manifest_key))
+    assert manifest["assets"] == ["assets/player.png"]
+    game_png = _read_object(storage, bucket, f"{prefix}/assets/player.png")
+    assert model_images == [game_png, game_png]
+    with Image.open(BytesIO(game_png)) as bundled:
+        assert bundled.format == "PNG" and bundled.size == (16, 32)
+        top, bottom = bundled.getpixel((8, 4)), bundled.getpixel((8, 27))
+        assert top[0] > 220 and top[2] < 30
+        assert bottom[0] < 30 and bottom[2] > 220
+
+
+@pytest.mark.parametrize("format", ["JPEG", "PNG"], ids=["large-jpeg", "large-png16"])
+def test_large_asset_uses_a_bounded_vision_preview_without_shrinking_the_bundle(env, format):
+    app, _, factory, storage, settings, _ = env
+    settings.llm_vision = True
+    size = (1200, 800)
+    if format == "JPEG":
+        image = Image.new("RGB", size, (30, 80, 145))
+        name, mime = "landscape.jpg", "image/jpeg"
+    else:
+        image = Image.new("I;16", size, 12000)
+        name, mime = "landscape.png", "image/png"
+    stream = BytesIO()
+    image.save(stream, format=format)
+    original = stream.getvalue()
+    previews = []
+
+    class ObservingModel(MockLLMClient):
+        def generate(self, system, prompt, *, image_url=None):
+            assert image_url.startswith("data:image/png;base64,")
+            previews.append(base64.b64decode(image_url.split(",", 1)[1], validate=True))
+            if len(previews) == 2:
+                return "<html></html>"
+            return super().generate(system, prompt, image_url=image_url)
+
+    client = _login(app)
+    response = _submit(client, data=original, name=name, mime=mime)
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert _run(env, task_id, ObservingModel(valid=True)) == "succeeded"
+
+    assert len(previews) == 3
+    for preview in previews:
+        assert len(preview) <= 2_500_000
+        with Image.open(BytesIO(preview)) as model_image:
+            assert model_image.size == (768, 512)
+            assert model_image.format == "PNG"
+            if format == "PNG":
+                assert model_image.getpixel((0, 0)) == (46, 46, 46)
+    with factory() as db:
+        original_key = db.get(GenerationTask, UUID(task_id)).input_asset_key
+    bucket = settings.minio_bucket
+    assert _read_object(storage, bucket, original_key) == original
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    manifest_key = detail["preview_manifest_url"].split(f"/{bucket}/", 1)[1]
+    player_key = manifest_key.replace("manifest.json", "assets/player.png")
+    game_png = _read_object(storage, bucket, player_key)
+    with Image.open(BytesIO(game_png)) as bundled:
+        assert bundled.format == "PNG" and bundled.size == size
+    if format == "PNG":
+        assert game_png == original
+
+
+def test_static_webp_keeps_transparency_in_a_text_only_game(env):
+    app, _, factory, storage, settings, _ = env
+    image = Image.new("RGBA", (8, 8), (255, 0, 0, 0))
+    image.putpixel((1, 1), (30, 80, 145, 128))
+    stream = BytesIO()
+    image.save(stream, format="WEBP", lossless=True)
+    original = stream.getvalue()
+
+    client = _login(app)
+    response = _submit(client, data=original, name="cat.webp", mime="image/webp")
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert _run(env, task_id, MockLLMClient(valid=True)) == "succeeded"
+
+    with factory() as db:
+        task = db.get(GenerationTask, UUID(task_id))
+        asset = db.scalar(select(Asset).where(Asset.storage_key == task.input_asset_key))
+        assert asset.mime_type == "image/webp"
+        original_key = asset.storage_key
+    bucket = settings.minio_bucket
+    assert storage.stat_object(bucket, original_key).content_type == "image/webp"
+    assert _read_object(storage, bucket, original_key) == original
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    manifest_key = detail["preview_manifest_url"].split(f"/{bucket}/", 1)[1]
+    prefix = manifest_key.rsplit("/", 1)[0]
+    game_png = _read_object(storage, bucket, f"{prefix}/assets/player.png")
+    with Image.open(BytesIO(game_png)) as bundled:
+        assert bundled.format == "PNG"
+        assert bundled.getpixel((0, 0))[3] == 0
+        assert bundled.getpixel((1, 1)) == (30, 80, 145, 128)
 
 
 @pytest.mark.parametrize("vision_enabled", [True, False])

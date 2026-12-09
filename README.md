@@ -1,6 +1,6 @@
 # Arcade Studio · AI 互动游戏平台
 
-创作者写一句玩法、传一张 PNG，后台多 Agent 生成一个可玩的小游戏，预览确认后一键发布；访客在首页看到卡片，点开就能在自己的浏览器里玩——游戏文件是从对象存储动态加载的，不打包进前端。
+创作者描述玩法并上传一张图片。后台多 Agent 生成可玩的小游戏，创作者确认预览后可发布。访客从首页点开卡片，浏览器从对象存储动态加载游戏。
 
 当前状态：S1–S4 四个故事全部实现并通过验收，五服务 Compose 一条命令起全套，首次启动自动建表、建 bucket、写入三款已发布示例游戏（其中「猫接鱼」来自一次真实 Create 流程）。
 
@@ -58,7 +58,9 @@ docker stop worker-mock && docker compose start worker
 
 mock 模型只从创意里读出"几条鱼/多少秒"，然后返回固定的接鱼游戏模板——它是一个确定性替身，不是真模型。边界写在 [docs/system-design.md 第 11 节](docs/system-design.md#11-已知问题与局部-mock-边界)，生成记录里 `agent_steps.model` 会是 `mock`。
 
-使用支持图片输入的模型时，在 `.env` 设置 `LLM_VISION=true` 并重新创建 worker。worker 从 MinIO 读取上传的 PNG，将图片内联到模型请求，本地 MinIO 无需对公网开放。生成的游戏使用打包后的相对素材路径。纯文本模型保持 `LLM_VISION=false`。
+Create 支持单张 PNG、JPEG（`.jpg` 或 `.jpeg`）或静态 WebP，最大 5 MB、1600 万像素。APNG 会逐帧校验，所有帧按画布面积累计最多 6400 万像素。原始上传保存在 MinIO 私有路径。JPEG 会按照片方向转换为 PNG，静态 WebP 转换时保留透明度。
+
+使用支持图片输入的模型时，在 `.env` 设置 `LLM_VISION=true` 并重新创建 worker。worker 以 PNG 内联图片到模型请求，本地 MinIO 无需对公网开放。模型预览长边最多 768 像素、PNG 字节数最多 250 万。游戏使用打包后的素材及其相对路径。纯文本模型保持 `LLM_VISION=false`。
 
 ### `.env.example` 各项含义
 
@@ -74,7 +76,7 @@ mock 模型只从创意里读出"几条鱼/多少秒"，然后返回固定的接
 | `LLM_MODEL` | 真实模型 ID；接 OpenAI 兼容接口时用它切换模型 |
 | `LLM_API_KEY` | 模型服务的 key，只在后端进程里使用 |
 | `LLM_BASE_URL` | 模型服务的 Chat Completions 兼容接口地址 |
-| `LLM_VISION` | 是否向模型请求内联上传的 PNG，默认关闭 |
+| `LLM_VISION` | 是否在模型请求中内联素材的 PNG 版本，默认关闭 |
 | `SESSION_SECRET` | 会话/签名用途的随机串，分享 Demo 前务必替换 |
 
 `.env` 已被 `.gitignore` 忽略，仓库里只有 `.env.example` 的占位值。

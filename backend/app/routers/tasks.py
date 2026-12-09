@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import PurePath
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -12,6 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
+from app.asset_processing import validate_upload
 from app.config import Settings
 from app.deps import get_session, get_settings, get_storage
 from app.models import AgentStep, Asset, Game, GameVersion, GenerationTask, User
@@ -21,7 +23,6 @@ from app.storage import public_url
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 _MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PLACEHOLDER_TITLE = "生成中"
 
 
@@ -77,23 +78,22 @@ def create_task(
     prompt = prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt must not be empty")
-    if file.content_type not in ("image/png", "image/x-png"):
-        raise HTTPException(status_code=400, detail="File must be a PNG image")
-
-    raw = file.file.read()
+    filename = file.filename or "未命名文件"
+    raw = file.file.read(_MAX_FILE_BYTES + 1)
     if len(raw) > _MAX_FILE_BYTES:
-        raise HTTPException(status_code=400, detail="File must be ≤ 5 MB")
-    # A declared content type is not proof: require the full eight-byte PNG signature.
-    if not raw.startswith(_PNG_SIGNATURE):
-        raise HTTPException(status_code=400, detail="File must be a PNG image")
+        raise HTTPException(status_code=400, detail=f"{filename}：文件大小不能超过 5 MB")
+    try:
+        mime_type, suffix = validate_upload(raw, PurePath(filename).suffix.lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{filename}：{exc}") from exc
 
     asset_id = uuid4()
-    storage_key = f"assets/{asset_id}.png"
+    storage_key = f"assets/{asset_id}{suffix}"
     asset = Asset(
         id=asset_id,
         user_id=current_user.id,
         storage_key=storage_key,
-        mime_type="image/png",
+        mime_type=mime_type,
         size_bytes=len(raw),
     )
     # The game row starts as a placeholder; packer fills in the generated metadata.
@@ -112,7 +112,7 @@ def create_task(
         storage_key,
         io.BytesIO(raw),
         length=len(raw),
-        content_type="image/png",
+        content_type=mime_type,
     )
 
     # The task owns its inputs; nothing about them is inferred from the game row.

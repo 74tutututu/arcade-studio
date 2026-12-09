@@ -37,7 +37,14 @@ from sqlalchemy.orm import Session as DbSession
 from sqlalchemy.orm import sessionmaker
 from urllib3.exceptions import HTTPError
 
-from app.asset_processing import TRIM_WHITE_BORDER, PreparedAsset, RecoloredAsset, prepare_png
+from app.asset_processing import (
+    TRIM_WHITE_BORDER,
+    PreparedAsset,
+    RecoloredAsset,
+    normalize_to_png,
+    prepare_png,
+    vision_png,
+)
 from app.config import Settings
 from app.database import create_database_engine
 from app.health import dependencies_ready
@@ -360,10 +367,15 @@ class _Run:
         planner_system = (
             PLANNER_SYSTEM + ASSET_RECOLOR_INSTRUCTIONS if asset_key else PLANNER_SYSTEM
         )
-        original_png = None
-        if self.settings.llm_vision and asset_key:
-            original_png = self.read_asset(asset_key)
-            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(original_png).decode("ascii")
+        base_png = None
+        if asset is not None and (self.settings.llm_vision or asset.mime_type != "image/png"):
+            raw = self.read_asset(asset.storage_key)
+            base_png = raw if asset.mime_type == "image/png" else normalize_to_png(raw)
+        vision_view = (
+            vision_png(base_png) if self.settings.llm_vision and base_png is not None else None
+        )
+        if vision_view is not None:
+            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(vision_view).decode("ascii")
             planner_system += (
                 " Describe the visible features of the attached image in asset_usage "
                 "and how the game will use it. Include asset_treatment as keep_original or "
@@ -379,20 +391,21 @@ class _Run:
             lambda raw: parse_spec(raw, prompt),
         )
         treatment = spec.pop("asset_treatment", "keep_original")
-        if colors and asset_key and original_png is None:
-            original_png = self.read_asset(asset_key)
+        if not self.settings.llm_vision:
             treatment = "keep_original"
-        prepared = (
-            prepare_png(original_png, treatment, colors) if original_png is not None else None
-        )
+            if colors and asset_key and base_png is None:
+                base_png = self.read_asset(asset_key)
+        prepared = prepare_png(base_png, treatment, colors) if base_png is not None else None
         variants = prepared.variants if prepared else ()
         if variants:
             asset_paths = [variant.path for variant in variants]
         implementer_system = IMPLEMENTER_SYSTEM + (
             RECOLORED_PLAYER_INSTRUCTION if variants else ORIGINAL_PLAYER_INSTRUCTION
         )
-        if self.image_url is not None and prepared is not None and prepared.png is not original_png:
-            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(prepared.png).decode("ascii")
+        if self.image_url is not None and prepared is not None and prepared.png is not base_png:
+            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(
+                vision_png(prepared.png)
+            ).decode("ascii")
 
         self.begin("implementer")
         html = self.call_llm(

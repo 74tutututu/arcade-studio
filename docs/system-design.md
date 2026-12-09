@@ -70,7 +70,7 @@ erDiagram
 |---|---|
 | `users` | `id` UUID 主键、`email` 唯一（小写归一）、`hashed_password`（argon2id）、`created_at` |
 | `sessions` | `id` UUID 即 cookie 值、`user_id`（级联删除）、`expires_at`（7 天，带时区，索引） |
-| `assets` | `id`、`user_id`、`storage_key` 唯一（`assets/<uuid>.png`）、`mime_type`、`size_bytes`（CHECK ≥ 0）、`created_at` |
+| `assets` | `id`、`user_id`、`storage_key` 唯一（`assets/<uuid>.<png或jpg或webp>`）、`mime_type`、`size_bytes`（CHECK ≥ 0）、`created_at` |
 | `games` | `id`、`owner_id`、`title`、`description`、`tags text[]`、`cover_key`（封面对象键）、`created_at` |
 | `game_versions` | `id`、`game_id`、`manifest_key`、`status ∈ {draft, published}`、`created_at`；**部分唯一索引** `ux_game_versions_published_game (game_id) WHERE status = 'published'` |
 | `generation_tasks` | `id`、`game_id`、`creator_id`、`prompt`、`input_asset_key`、`status ∈ {pending, running, succeeded, failed}`、`current_step`、`error_summary`、`created_at`、`updated_at`（同时充当租约时间戳） |
@@ -101,7 +101,7 @@ erDiagram
 | GET | `/api/games` | 无 | 只返回有 `published` 版本的游戏；卡片含标题、简介、标签、封面、作者邮箱、发布时间（取 `game_versions.created_at`） |
 | GET | `/api/games/:game_id` | 无 | 额外返回 `manifest_url`；无 published 版本或不存在 → `404` |
 | GET | `/api/games/:game_id/versions/:version_id` | 必须 + 所有者 | 所有者预览草稿；非所有者或不匹配一律 `404`（不泄露存在性） |
-| POST | `/api/tasks` | 必须 | `multipart/form-data: prompt, file`；空创意 `400`、非 PNG 类型/签名不符 `400`、>5 MB `400`；成功 `201 {task_id}` |
+| POST | `/api/tasks` | 必须 | `multipart/form-data` 传 `prompt` 和单张 PNG、JPEG 或静态 WebP `file`。创意为空或图片无效时返回 `400`，成功返回 `201 {task_id}`。 |
 | GET | `/api/tasks/:id` | 必须 + 创建者 | 返回状态、`current_step`、`error_summary`、全部 `steps`、`version_id/version_status`、`preview_manifest_url`；他人任务 `404` |
 | POST | `/api/games/:game_id/publish` | 必须 + 所有者 | 提升最新草稿为 published；无草稿 `409`、产物对象缺失 `409`、非所有者 `403` |
 
@@ -160,7 +160,7 @@ arcade-games/
     manifest.json
     index.html
     assets/cover.svg | assets/player.png
-  assets/<asset_id>.png                # 创作者上传的原始素材（私有）
+  assets/<asset_id>.<png|jpg|webp>     # 创作者上传的原始素材（私有）
 ```
 
 `manifest.json`（由后端确定性生成，不交给模型）：
@@ -193,7 +193,7 @@ arcade-games/
 | 面 | 当前做法 | 边界/局限 |
 |---|---|---|
 | 生成代码执行 | `sandbox="allow-scripts"` iframe，无 `allow-same-origin`、无 `allow-top-navigation`；宿主校验消息来源 | 沙箱隔离的是宿主权限，**不隔离网络**：游戏代码理论上可以发起跨域请求。目前靠运行时契约（自包含、无外部请求）+ 校验器 + 人工预览约束，未加 CSP |
-| 上传素材 | 只收 PNG：`content_type` ∈ {image/png, image/x-png}、**8 字节 PNG 签名**校验、≤ 5 MB；服务端生成 UUID key，不用原始文件名 | 不解析像素，不解码 PNG，不做图片病毒扫描；5 MB 的 PNG 解压后可能很大（浏览器解码时才暴露） |
+| 上传素材 | 允许单张 PNG、JPEG 或静态 WebP，限制 5 MB 和 1600 万像素。服务端解码、核对实际格式与后缀，使用 UUID 和实际格式存储原件。APNG 逐帧解码，按画布面积累计最多校验 6400 万像素。 | 模型和游戏包使用 PNG。模型预览长边最多 768 像素、PNG 字节数最多 250 万。JPEG 转换时校正方向，WebP 转换时保留透明度。当前没有图片病毒扫描。 |
 | Prompt injection | 创作者文本只作为 user message 的**数据**进入 planner；模型没有任何工具、文件系统或网络访问，拿不到 API key、数据库或对象存储凭据；它的输出还要过确定性校验器，最后在沙箱里运行 | 模型仍可能把"忽略上面的规则"之类的话写进 HTML 或玩法里；产物层没有内容审核，见第 11 节 |
 | 密钥 | provider key、MinIO 密钥、session secret 只在后端进程的 `Settings` 里；前端只拿到 `minio_public_endpoint` 拼出的公开 URL；仓库只有 `.env.example` 占位符 | Compose 默认值就是占位值，真实 key 放被忽略的 `.env` |
 | 对象存储 | bucket 策略只放行 `games/*` 的匿名 `s3:GetObject`；`assets/*`（原始素材）与 bucket 列表保持私有；写入只有后端凭据能做 | 策略是全量覆盖式设置，`initialize_bucket` 每次启动重写；没有按目录拒绝写入的显式 Deny（匿名写本来就无权限） |
@@ -319,7 +319,7 @@ CREATE INDEX ix_oauth_accounts_user ON oauth_accounts (user_id);
 
 - 第三款预置游戏「猫接鱼」来自 ticket 07 的 `LLM_MOCK=1` 演示。随后以 DeepSeek 官方 API 完成一次独立的真实生成验证，任务编号和产物检查见[真实生成记录](verification/deepseek-live.md)。
 - `MockLLMClient` 只做两件事：从创意文本里抓"多少条鱼""多少秒"两个数字，然后用固定模板渲染一个真实可玩的接鱼游戏（Canvas、方向键/指针移动、倒计时、`GAME_OVER` 契约）。它**不懂**自由创意——换成"太空射击"或"解谜"，产物仍是接鱼模板。
-- 两种模式共用 HTTP 上传、PNG 校验、任务表、状态机、确定性校验器、MinIO 打包、版本行、发布和 Play 加载。真实模式在 worker 中配置供应商的 `LLM_API_KEY`、`LLM_MODEL` 和 `LLM_BASE_URL`，关闭 `LLM_MOCK`。
+- 两种模式共用 HTTP 上传、图片校验、任务表、状态机、确定性校验器、MinIO 打包、版本行、发布和 Play 加载。真实模式在 worker 中配置供应商的 `LLM_API_KEY`、`LLM_MODEL` 和 `LLM_BASE_URL`，关闭 `LLM_MOCK`。
 - 数据库里 `agent_steps.model = 'mock'`，任何一条生成记录都能看出走的是哪条路径。
 
 **其它已知问题**

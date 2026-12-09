@@ -1,11 +1,10 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiError, apiJson, errorMessage, type CreateTaskResponse } from '../lib/api';
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB, same limit as POST /api/tasks
-// The backend accepts both spellings (backend/app/routers/tasks.py).
-const PNG_TYPES = ['image/png', 'image/x-png'];
+const IMAGE_NAME = /\.(png|jpe?g|webp)$/i;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -15,6 +14,7 @@ function formatBytes(bytes: number): string {
 
 function Create() {
   const navigate = useNavigate();
+  const fileInput = useRef<HTMLInputElement>(null);
   const [prompt, setPrompt] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -29,25 +29,27 @@ function Create() {
       setFile(null);
       return;
     }
-    // Validate on the client so an invalid pick never reaches the network.
-    if (!PNG_TYPES.includes(picked.type)) {
+    // The server checks the decoded image against the selected suffix.
+    if (!IMAGE_NAME.test(picked.name)) {
       e.target.value = '';
       setFile(null);
-      setFileError('只支持 PNG 图片（image/png）');
+      setFileError(`${picked.name}：请选择 PNG、JPEG 或静态 WebP 图片`);
       return;
     }
     if (picked.size > MAX_FILE_BYTES) {
       e.target.value = '';
       setFile(null);
-      setFileError(`图片大小 ${formatBytes(picked.size)} 超过 5 MB 上限`);
+      setFileError(`${picked.name}：图片大小 ${formatBytes(picked.size)} 超过 5 MB 上限`);
       return;
     }
     setFile(picked);
   };
 
   const clearFile = () => {
+    if (fileInput.current) fileInput.current.value = '';
     setFile(null);
     setFileError(null);
+    setError(null);
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -60,7 +62,7 @@ function Create() {
       return;
     }
     if (!file) {
-      setError(fileError ?? '请选择一张 PNG 图片作为游戏素材');
+      setError(fileError ? null : '请选择一张图片作为游戏素材');
       return;
     }
 
@@ -100,7 +102,7 @@ function Create() {
 
         <h1 className="mt-8 text-3xl font-semibold">做一个属于你的小游戏</h1>
         <p className="mt-2 text-sm text-stone-400">
-          用一句话描述玩法，再上传一张 PNG 作为主角素材。生成过程会实时展示每一步。
+          描述玩法并上传一张素材图片，随后可查看每一步生成进度。
         </p>
 
         <form
@@ -129,12 +131,14 @@ function Create() {
 
           <div>
             <label htmlFor="asset" className="mb-2 block text-sm text-stone-300">
-              素材图片（PNG，≤ 5 MB） <span className="text-red-400">*</span>
+              素材图片（PNG、JPEG 或静态 WebP，≤ 5 MB，≤ 1600 万像素）{" "}
+              <span className="text-red-400">*</span>
             </label>
             <input
               id="asset"
+              ref={fileInput}
               type="file"
-              accept=".png,image/png,image/x-png"
+              accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
               onChange={handleFileChange}
               className="block w-full cursor-pointer rounded-md border border-dashed border-stone-700 bg-stone-950 px-3 py-3 text-sm text-stone-400 file:mr-3 file:rounded file:border-0 file:bg-stone-800 file:px-3 file:py-1.5 file:text-stone-100 hover:file:bg-stone-700"
             />
