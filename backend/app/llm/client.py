@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +284,7 @@ MOCK_INVALID_HTML = """<!DOCTYPE html>
 
 @runtime_checkable
 class LLMClient(Protocol):
-    def generate(self, system: str, prompt: str) -> str: ...
+    def generate(self, system: str, prompt: str, *, image_url: str | None = None) -> str: ...
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +293,15 @@ class LLMClient(Protocol):
 
 
 class OpenAIClient:
-    def __init__(self, api_key: str, model: str, base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str | None = None,
+        timeout: int = 300,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        max_tokens: int = 8192,
+    ) -> None:
         try:
             from openai import OpenAI
         except ImportError as exc:
@@ -301,22 +309,46 @@ class OpenAIClient:
         # Retries belong to the state machine (one retry per step), not the SDK.
         self._client = OpenAI(
             api_key=api_key,
-            timeout=60,
+            timeout=timeout,
             max_retries=0,
-            **({"base_url": base_url} if base_url else {}),
+            base_url=base_url or None,
         )
         self._model = model
+        self._reasoning_effort = reasoning_effort
+        self._max_tokens = max_tokens
 
-    def generate(self, system: str, prompt: str) -> str:
+    def generate(self, system: str, prompt: str, *, image_url: str | None = None) -> str:
+        from openai import omit
+        from openai.types.chat import ChatCompletionUserMessageParam
+
+        user_message: ChatCompletionUserMessageParam = {"role": "user", "content": prompt}
+        if image_url:
+            user_message["content"] = [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]
         response = self._client.chat.completions.create(
             model=self._model,
             messages=[
                 {"role": "system", "content": system},
-                {"role": "user", "content": prompt},
+                user_message,
             ],
             temperature=0.7,
+            reasoning_effort=self._reasoning_effort or omit,
+            max_tokens=self._max_tokens,
+            stream=True,
         )
-        return response.choices[0].message.content or ""
+        chunks: list[str] = []
+        with response:
+            for chunk in response:
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.finish_reason == "length":
+                    raise ValueError("model output reached the token limit")
+                if choice.delta.content:
+                    chunks.append(choice.delta.content)
+        return "".join(chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -327,11 +359,10 @@ class OpenAIClient:
 def _spec_from_implementer_prompt(prompt: str) -> dict[str, str]:
     """Read back the planner's JSON that the worker pasted into the implementer prompt."""
     start = prompt.find("{")
-    end = prompt.rfind("}")
-    if start == -1 or end <= start:
+    if start == -1:
         return dict(MOCK_SPEC)
     try:
-        data = json.loads(prompt[start : end + 1])
+        data, _ = json.JSONDecoder().raw_decode(prompt[start:])
     except json.JSONDecodeError:
         return dict(MOCK_SPEC)
     return data if isinstance(data, dict) else dict(MOCK_SPEC)
@@ -356,7 +387,7 @@ class MockLLMClient:
         self._html = html
         self._call_count = 0
 
-    def generate(self, system: str, prompt: str) -> str:
+    def generate(self, system: str, prompt: str, *, image_url: str | None = None) -> str:
         self._call_count += 1
         # The worker embeds the agent role in the system prompt; the mock
         # dispatches on that marker so planner/implementer get distinct outputs.

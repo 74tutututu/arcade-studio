@@ -6,6 +6,7 @@ are repeatable; PostgreSQL (isolated schema) and MinIO are the real Compose serv
 
 from __future__ import annotations
 
+import base64
 import json
 import struct
 import zlib
@@ -82,7 +83,7 @@ class _WriteFailingStorage:
 def env(migrated_database):
     engine, environment = migrated_database
     # Real MinIO credentials come from the container env; only the DB schema is isolated.
-    settings = Settings(database_url=environment["DATABASE_URL"], debug=True)
+    settings = Settings(database_url=environment["DATABASE_URL"], debug=True, llm_vision=False)
     storage = create_storage_client(settings)
     factory = sessionmaker(bind=engine)
     created_prefixes: list[str] = []
@@ -224,6 +225,83 @@ def test_create_task_stores_inputs_on_the_task_row(env):
 # ---------------------------------------------------------------------------
 # State machine: success path
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("vision_enabled", [True, False])
+def test_player_asset_reaches_implementer_and_repair(env, vision_enabled):
+    idea = "用我的猫图做主角，30 秒内接到 5 条鱼就赢。{玩家角色}"
+    asset_usage = "猫头贴图"
+
+    class RecordingModel(MockLLMClient):
+        def __init__(self):
+            super().__init__()
+            self.requests = []
+
+        def generate(self, system, prompt, *, image_url=None):
+            self.requests.append((system, prompt, image_url))
+            if len(self.requests) == 1:
+                spec = json.loads(MOCK_SPEC_JSON)
+                spec["asset_usage"] = asset_usage
+                spec["win_condition"] = "接到 5 条鱼"
+                return json.dumps(spec, ensure_ascii=False)
+            if len(self.requests) == 2:
+                return "<html></html>"
+            return super().generate(system, prompt)
+
+    app, _, _, _, settings, _ = env
+    settings.llm_vision = vision_enabled
+    client = _login(app)
+    data = _png()
+    task_id = _submit(client, prompt=idea, data=data).json()["task_id"]
+    model = RecordingModel()
+    assert _run(env, task_id, model) == "succeeded"
+    data_url = "data:image/png;base64," + base64.b64encode(data).decode()
+    assert [image_url for _, _, image_url in model.requests] == [
+        data_url if vision_enabled else None
+    ] * 3
+    for system, prompt, _ in model.requests[1:]:
+        assert (
+            "You MUST load and display the player image from 'assets/player.png' "
+            "in the game canvas, as the main character sprite"
+        ) in system
+        assert f"Creator idea:\n{idea}" in prompt
+        assert f"Planner asset_usage: {asset_usage}" in prompt
+        assert "relative path 'assets/player.png'" in prompt
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert "var TARGET = 5;" in next(
+        step["output_summary"] for step in detail["steps"] if step["step_name"] == "repair"
+    )
+    assert data_url not in json.dumps(detail)
+
+
+def test_vision_failure_redacts_png_echoes_in_task_details_and_logs(env, caplog):
+    class EchoingModel:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, system, prompt, *, image_url=None):
+            self.calls += 1
+            if self.calls == 1:
+                return f"Invalid planner output: {image_url}"
+            raise ValueError(f"Image was rejected: {image_url}; check PNG format")
+
+    app, _, _, _, settings, _ = env
+    settings.llm_vision = True
+    client = _login(app)
+    data = _png()
+    task_id = _submit(client, data=data).json()["task_id"]
+
+    assert _run(env, task_id, EchoingModel()) == "failed"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert "planner: model call failed: ValueError" in detail["error_summary"]
+    assert "check PNG format" in detail["error_summary"]
+    assert "Invalid planner output:" in detail["steps"][0]["output_summary"]
+    assert "Image was rejected:" in detail["steps"][1]["output_summary"]
+    assert task_id in caplog.text
+    encoded_prefix = base64.b64encode(data).decode()[:32]
+    assert encoded_prefix not in json.dumps(detail)
+    assert encoded_prefix not in caplog.text
 
 
 def test_task_succeeds_with_draft_version_and_bundle_in_storage(env):

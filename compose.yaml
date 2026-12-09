@@ -14,6 +14,10 @@ x-backend: &backend
     LLM_MODEL: ${LLM_MODEL:-replace-with-model-id}
     LLM_API_KEY: ${LLM_API_KEY:-replace-with-provider-api-key}
     LLM_BASE_URL: ${LLM_BASE_URL:-}
+    LLM_VISION: ${LLM_VISION:-false}
+    LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+    LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8192}
+    LLM_TIMEOUT: ${LLM_TIMEOUT:-300}
     SESSION_SECRET: ${SESSION_SECRET:-replace-with-random-session-secret}
   restart: unless-stopped
   init: true

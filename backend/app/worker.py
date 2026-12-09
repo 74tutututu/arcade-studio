@@ -11,6 +11,7 @@ ever holds generated metadata, which packer writes after the bundle is uploaded.
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import logging
@@ -19,6 +20,7 @@ import re
 import signal
 import sys
 import time
+import traceback
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -40,7 +42,7 @@ from app.database import create_database_engine
 from app.health import dependencies_ready
 from app.llm.client import LLMClient, MockLLMClient, OpenAIClient
 from app.models import AgentStep, Asset, Game, GameVersion, GenerationTask
-from app.storage import create_storage_client, public_url
+from app.storage import create_storage_client
 
 HEARTBEAT_PATH = Path("/tmp/arcade-worker-heartbeat")
 POLL_SECONDS = 2
@@ -49,6 +51,7 @@ RUNNING_LEASE = timedelta(minutes=5)  # reclaim a task abandoned by a dead worke
 LLM_ATTEMPTS = 2  # one call plus one retry on model failure
 SUMMARY_LIMIT = 2000
 ASSET_PATH = "assets/player.png"
+PNG_DATA_URL_PREFIX = "data:image/png;base64,"
 SPEC_FIELDS = ("title", "hint", "mechanics", "win_condition", "asset_usage")
 
 logger = logging.getLogger(__name__)
@@ -56,6 +59,7 @@ T = TypeVar("T")
 
 # window.parent.postMessage and bare parent.postMessage are both acceptable.
 _POSTMESSAGE = re.compile(r"(window\.)?parent\.postMessage")
+_INLINE_PNG = re.compile(re.escape(PNG_DATA_URL_PREFIX) + r"[a-z0-9+/]+={0,2}", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +75,9 @@ def build_llm_client(settings: Settings) -> LLMClient:
         api_key=settings.llm_api_key.get_secret_value(),
         model=settings.llm_model,
         base_url=settings.llm_base_url,
+        timeout=settings.llm_timeout,
+        reasoning_effort=settings.llm_reasoning_effort or None,
+        max_tokens=settings.llm_max_tokens,
     )
 
 
@@ -79,8 +86,12 @@ def build_llm_client(settings: Settings) -> LLMClient:
 # ---------------------------------------------------------------------------
 
 
-def _truncate(text: str, limit: int = SUMMARY_LIMIT) -> str:
-    return text[:limit]
+def _redact_inline_png(text: str) -> str:
+    return _INLINE_PNG.sub("[inline PNG omitted]", text)
+
+
+def _summary(text: str) -> str:
+    return _redact_inline_png(text)[:SUMMARY_LIMIT]
 
 
 def validate_html(html: str) -> list[str]:
@@ -154,19 +165,32 @@ PLANNER_SYSTEM = (
 IMPLEMENTER_SYSTEM = (
     "You are the implementer agent of a browser mini-game generator. Write one complete, "
     "self-contained index.html (inline CSS and JS, no external network requests). "
-    f"The uploaded image is available at the relative URL '{ASSET_PATH}' and must be drawn "
-    "as described in the spec. When the game ends (win or lose) call "
+    "When the creator's idea or gameplay spec assigns the uploaded image to the player character, "
+    "apply this rule: "
+    f"You MUST load and display the player image from '{ASSET_PATH}' "
+    "in the game canvas, as the main character sprite. "
+    "For other asset roles, load the original PNG and display it during gameplay as directed "
+    "by asset_usage. When the game ends (win or lose) call "
     "window.parent.postMessage({ type: 'GAME_OVER', score: <number>, won: <boolean> }, '*'). "
-    "Show the hint on screen. Reply with the HTML document only."
+    "Show the hint on screen. "
+    "Keep the code concise; implement the core gameplay first and skip non-essential "
+    "visual polish. "
+    "Reply with the HTML document only."
 )
 
 
-def implementer_prompt(spec: dict[str, str], asset_url: str, errors: list[str] | None) -> str:
+def implementer_prompt(
+    spec: dict[str, str], idea: str, asset_path: str | None, errors: list[str] | None
+) -> str:
     parts = [
         "Gameplay spec:\n" + json.dumps(spec, ensure_ascii=False, indent=2),
-        f"Uploaded image: {asset_url}. Inside the game load it from the relative URL "
-        f"'{ASSET_PATH}'.",
+        f"Creator idea:\n{idea}",
     ]
+    if asset_path:
+        parts.append(
+            f"Load the original uploaded PNG from the relative path '{asset_path}'.\n"
+            f"Planner asset_usage: {spec['asset_usage']}"
+        )
     if errors:
         parts.append(
             "Your previous index.html failed validation; return a fixed, complete document. "
@@ -202,6 +226,7 @@ class _Run:
         self.settings = settings
         self.llm = llm
         self.model_name = model_name
+        self.image_url: str | None = None
 
     def begin(self, step_name: str) -> None:
         self.task.current_step = step_name
@@ -214,8 +239,8 @@ class _Run:
                 task_id=self.task.id,
                 step_name=step_name,
                 model=model,
-                input_summary=_truncate(inp),
-                output_summary=_truncate(out),
+                input_summary=_summary(inp),
+                output_summary=_summary(out),
             )
         )
         self.db.commit()
@@ -225,15 +250,18 @@ class _Run:
         last_error = ""
         for attempt in range(1, LLM_ATTEMPTS + 1):
             try:
-                raw = self.llm.generate(system, prompt)
+                if self.image_url:
+                    raw = self.llm.generate(system, prompt, image_url=self.image_url)
+                else:
+                    raw = self.llm.generate(system, prompt)
             except Exception as exc:  # noqa: BLE001 - provider errors vary by SDK
-                last_error = f"model call failed: {type(exc).__name__}: {exc}"
+                last_error = _redact_inline_png(f"model call failed: {type(exc).__name__}: {exc}")
                 self.record(step_name, self.model_name, prompt, f"attempt {attempt}: {last_error}")
                 continue
             try:
                 result = parse(raw)
             except ValueError as exc:  # json.JSONDecodeError is a ValueError
-                last_error = f"model output rejected: {exc}"
+                last_error = _redact_inline_png(f"model output rejected: {exc}")
                 self.record(
                     step_name, self.model_name, prompt, f"attempt {attempt}: {last_error}\n{raw}"
                 )
@@ -244,17 +272,29 @@ class _Run:
 
     def run(self, prompt: str, asset: Asset | None) -> None:
         asset_key = asset.storage_key if asset else None
-        asset_url = public_url(self.settings, asset_key) if asset_key else "(none)"
-        asset_paths = [ASSET_PATH] if asset_key else []
+        asset_path = ASSET_PATH if asset_key else None
+        asset_paths = [asset_path] if asset_path else []
 
         self.begin("planner")
-        spec = self.call_llm("planner", PLANNER_SYSTEM, f"Creator idea:\n{prompt}", parse_spec)
+        planner_system = PLANNER_SYSTEM
+        if self.settings.llm_vision and asset_key:
+            obj = self.storage.get_object(self.settings.minio_bucket, asset_key)
+            try:
+                self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(obj.read()).decode()
+            finally:
+                obj.close()
+                obj.release_conn()
+            planner_system += (
+                " Describe the visible features of the attached image in asset_usage "
+                "and how the game will use the original PNG."
+            )
+        spec = self.call_llm("planner", planner_system, f"Creator idea:\n{prompt}", parse_spec)
 
         self.begin("implementer")
         html = self.call_llm(
             "implementer",
             IMPLEMENTER_SYSTEM,
-            implementer_prompt(spec, asset_url, None),
+            implementer_prompt(spec, prompt, asset_path, None),
             strip_fences,
         )
 
@@ -281,7 +321,7 @@ class _Run:
             html = self.call_llm(
                 "repair",
                 IMPLEMENTER_SYSTEM,
-                implementer_prompt(spec, asset_url, errors),
+                implementer_prompt(spec, prompt, asset_path, errors),
                 strip_fences,
             )
 
@@ -394,7 +434,11 @@ def process_task(
             llm=llm,
         )
     except Exception as exc:
-        logger.exception("task=%s crashed outside the state machine", task_id)
+        logger.error(
+            "task=%s crashed outside the state machine\n%s",
+            task_id,
+            _redact_inline_png(traceback.format_exc()),
+        )
         _mark_failed(task_id, session_factory, f"worker error: {type(exc).__name__}: {exc}")
         return "failed"
 
@@ -407,10 +451,14 @@ def _mark_failed(task_id: UUID, session_factory: Callable[[], DbSession], reason
             if task is None or task.status in ("succeeded", "failed"):
                 return
             task.status = "failed"
-            task.error_summary = _truncate(reason)
+            task.error_summary = _summary(reason)
             db.commit()
     except Exception:
-        logger.exception("task=%s could not be marked failed", task_id)
+        logger.error(
+            "task=%s could not be marked failed\n%s",
+            task_id,
+            _redact_inline_png(traceback.format_exc()),
+        )
 
 
 def _process_task(
@@ -452,12 +500,14 @@ def _process_task(
                 else (f"{current.current_step}: unexpected error: {type(exc).__name__}: {exc}")
             )
             current.status = "failed"
-            current.error_summary = _truncate(reason)
+            current.error_summary = _summary(reason)
             db.commit()
             if isinstance(exc, TaskFailed):
-                logger.warning("task=%s failed: %s", task_id, reason)
+                logger.warning("task=%s failed: %s", task_id, _redact_inline_png(reason))
             else:
-                logger.exception("task=%s crashed", task_id)
+                logger.error(
+                    "task=%s crashed\n%s", task_id, _redact_inline_png(traceback.format_exc())
+                )
             return "failed"
         return task.status
 

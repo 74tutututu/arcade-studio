@@ -58,6 +58,8 @@ docker stop worker-mock && docker compose start worker
 
 mock 模型只从创意里读出"几条鱼/多少秒"，然后返回固定的接鱼游戏模板——它是一个确定性替身，不是真模型。边界写在 [docs/system-design.md 第 11 节](docs/system-design.md#11-已知问题与局部-mock-边界)，生成记录里 `agent_steps.model` 会是 `mock`。
 
+使用支持图片输入的模型时，在 `.env` 设置 `LLM_VISION=true` 并重新创建 worker。worker 从 MinIO 读取上传的 PNG，将图片内联到模型请求，本地 MinIO 无需对公网开放。生成的游戏使用打包后的相对素材路径。纯文本模型保持 `LLM_VISION=false`。
+
 ### `.env.example` 各项含义
 
 | 变量 | 用途 |
@@ -71,6 +73,8 @@ mock 模型只从创意里读出"几条鱼/多少秒"，然后返回固定的接
 | `WEB_ORIGIN` | 允许跨域读取游戏文件的前端来源（无尾斜杠），也决定 `Secure` cookie 之外的开发假设 |
 | `LLM_MODEL` | 真实模型 ID；接 OpenAI 兼容接口时用它切换模型 |
 | `LLM_API_KEY` | 模型服务的 key，只在后端进程里使用 |
+| `LLM_BASE_URL` | 模型服务的 Chat Completions 兼容接口地址 |
+| `LLM_VISION` | 是否向模型请求内联上传的 PNG，默认关闭 |
 | `SESSION_SECRET` | 会话/签名用途的随机串，分享 Demo 前务必替换 |
 
 `.env` 已被 `.gitignore` 忽略，仓库里只有 `.env.example` 的占位值。
