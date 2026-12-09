@@ -5,8 +5,8 @@ planner -> implementer -> validator -> repair (<= 2) -> packer
 ``process_task`` runs one task to a terminal state and is what tests call directly.
 ``main`` polls pending tasks every 2 seconds.
 
-Task inputs live on the task row (``prompt``, ``input_asset_key``). The game row only
-ever holds generated metadata, which packer writes after the bundle is uploaded.
+The task and its numbered associations own the inputs. The game row only ever holds
+generated metadata, which packer writes after the bundle is uploaded.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import sys
 import time
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -39,17 +40,24 @@ from urllib3.exceptions import HTTPError
 
 from app.asset_processing import (
     TRIM_WHITE_BORDER,
-    PreparedAsset,
     RecoloredAsset,
     normalize_to_png,
     prepare_png,
+    vision_contact_sheet,
     vision_png,
 )
+from app.asset_selection import mentioned_assets
 from app.config import Settings
 from app.database import create_database_engine
 from app.health import dependencies_ready
 from app.llm.client import LLMClient, MockLLMClient, OpenAIClient
-from app.models import AgentStep, Asset, Game, GameVersion, GenerationTask
+from app.models import AgentStep, Asset, Game, GameVersion, GenerationTask, GenerationTaskAsset
+from app.multi_asset_planning import (
+    MULTI_ASSET_INSTRUCTIONS,
+    ImageChoice,
+    image_instructions,
+    parse_image_choices,
+)
 from app.storage import create_storage_client
 
 HEARTBEAT_PATH = Path("/tmp/arcade-worker-heartbeat")
@@ -121,21 +129,19 @@ def validate_html(html: str) -> list[str]:
 
 
 def validate_bundle(
-    html: str, asset_paths: list[str], storage: Minio, bucket: str, asset_key: str | None
+    html: str, asset_paths: list[str], storage: Minio, bucket: str, asset_keys: list[str]
 ) -> list[str]:
     errors = validate_html(html)
+    entry = re.sub(r"<!--.*?-->", "", html, flags=re.DOTALL)
     for path in asset_paths:
-        # Acceptance S3 requires the uploaded image to actually appear in the game.
-        if path not in html:
+        # A path in the manifest or an HTML comment alone cannot load an image.
+        if path not in entry:
             errors.append(f"Entry index.html never references the declared asset {path}")
-    if asset_paths:
-        if asset_key is None:
-            errors.append("Manifest declares assets but no uploaded asset is linked to the task")
-        else:
-            try:
-                storage.stat_object(bucket, asset_key)
-            except S3Error:
-                errors.append(f"Declared asset is missing from storage: {asset_key}")
+    for key in asset_keys:
+        try:
+            storage.stat_object(bucket, key)
+        except S3Error:
+            errors.append(f"Declared asset is missing from storage: {key}")
     return errors
 
 
@@ -147,6 +153,9 @@ _FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
 _ASSET_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _ASSET_COLOR_IN_TEXT = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
 _IDEA_CLAUSE = re.compile(r"[。！？；;!?\n]+")
+_NUMBERED_CLAUSE = re.compile(
+    r"[,，]\s*(?=(?:图片?|images?|assets?|第)\s*#?\s*[0-9０-９一二三四五])", re.I
+)
 _KEEP_COLOR = re.compile(
     r"不要|不得|别把|不改|无需改|保留.{0,12}原色|保持.{0,12}原色|"
     r"\b(?:don't|do not|never)\b|\b(?:keep|preserve)\b.{0,28}\boriginal colou?r",
@@ -166,12 +175,17 @@ def strip_fences(text: str) -> str:
     return match.group(1) if match else text.strip()
 
 
-def _explicit_color_source(source: str, idea: str, color: str) -> bool:
+def _explicit_color_source(source: str, idea: str, color: str, number: int | None = None) -> bool:
     # Check context as well as the excerpt so a model cannot drop a preceding negation.
     source_text = source.strip().rstrip("。！？；;!?")
     if not _RECOLOR_INTENT.search(source_text) or _GAME_DECORATION.search(source_text):
         return False
-    for clause in _IDEA_CLAUSE.split(idea):
+    clauses = _IDEA_CLAUSE.split(idea)
+    if number is not None:
+        clauses = [part for clause in clauses for part in _NUMBERED_CLAUSE.split(clause)]
+        if number not in mentioned_assets(source_text):
+            return False
+    for clause in clauses:
         if source_text.casefold() not in clause.casefold() or _KEEP_COLOR.search(clause):
             continue
         explicit_hexes = {value.lower() for value in _ASSET_COLOR_IN_TEXT.findall(clause)}
@@ -182,6 +196,12 @@ def _explicit_color_source(source: str, idea: str, color: str) -> bool:
 
 def parse_spec(text: str, idea: str) -> tuple[dict[str, str], list[str]]:
     data = json.loads(strip_fences(text))
+    return _spec_fields(data), _parse_asset_colors(
+        data.get("asset_recolors") if isinstance(data, dict) else None, idea
+    )
+
+
+def _spec_fields(data: object) -> dict[str, str]:
     if not isinstance(data, dict):
         raise ValueError("spec must be a JSON object")
     missing = [field for field in SPEC_FIELDS if not str(data.get(field, "")).strip()]
@@ -190,7 +210,10 @@ def parse_spec(text: str, idea: str) -> tuple[dict[str, str], list[str]]:
     spec = {field: str(data[field]).strip() for field in SPEC_FIELDS}
     if data.get("asset_treatment") == TRIM_WHITE_BORDER:
         spec["asset_treatment"] = TRIM_WHITE_BORDER
-    raw_recolors = data.get("asset_recolors")
+    return spec
+
+
+def _parse_asset_colors(raw_recolors: object, idea: str, number: int | None = None) -> list[str]:
     colors: list[str] = []
     if isinstance(raw_recolors, list):
         for recolor in raw_recolors:
@@ -202,13 +225,13 @@ def parse_spec(text: str, idea: str) -> tuple[dict[str, str], list[str]]:
                 and _ASSET_COLOR.fullmatch(color)
                 and isinstance(source, str)
                 and source.strip()
-                and _explicit_color_source(source.strip(), idea, color)
+                and _explicit_color_source(source.strip(), idea, color, number)
                 and color.lower() not in colors
             ):
                 colors.append(color.lower())
                 if len(colors) == MAX_ASSET_COLORS:
                     break
-    return spec, colors
+    return colors
 
 
 # Each system prompt names its agent role; MockLLMClient dispatches on "planner".
@@ -259,7 +282,6 @@ def implementer_prompt(
     idea: str,
     asset_path: str | None,
     variants: tuple[RecoloredAsset, ...],
-    errors: list[str] | None,
 ) -> str:
     parts = [
         "Gameplay spec:\n" + json.dumps(spec, ensure_ascii=False, indent=2),
@@ -279,11 +301,6 @@ def implementer_prompt(
             "Use the literal relative paths below so that each reference can be validated.\n"
             + paths
         )
-    if errors:
-        parts.append(
-            "Your previous index.html failed validation; return a fixed, complete document. "
-            "Errors:\n- " + "\n- ".join(errors)
-        )
     return "\n\n".join(parts)
 
 
@@ -294,6 +311,14 @@ def implementer_prompt(
 
 class TaskFailed(Exception):
     pass
+
+
+@dataclass
+class _GameAssets:
+    files: dict[str, tuple[str, bytes | None]]
+    required_paths: list[str]
+    instructions: str
+    summary: str = ""
 
 
 class _Run:
@@ -358,12 +383,65 @@ class _Run:
             return result
         raise TaskFailed(f"{step_name}: {last_error}")
 
-    def run(self, prompt: str, asset: Asset | None) -> None:
+    def run(self, prompt: str, assets: list[tuple[int, Asset]]) -> None:
+        self.begin("planner")
+        if len(assets) > 1:
+            spec, game_assets = self.plan_numbered_assets(prompt, assets)
+            implementer_system = IMPLEMENTER_SYSTEM
+        else:
+            spec, game_assets = self.plan_single_asset(prompt, assets[0][1] if assets else None)
+            implementer_system = IMPLEMENTER_SYSTEM + (
+                RECOLORED_PLAYER_INSTRUCTION
+                if any(path != ASSET_PATH for path in game_assets.required_paths)
+                else ORIGINAL_PLAYER_INSTRUCTION
+            )
+
+        self.begin("implementer")
+        html = self.call_llm(
+            "implementer", implementer_system, game_assets.instructions, strip_fences
+        )
+        asset_keys = list(dict.fromkeys(key for key, _ in game_assets.files.values()))
+        repairs = 0
+        while True:
+            self.begin("validator")
+            errors = validate_bundle(
+                html,
+                game_assets.required_paths,
+                self.storage,
+                self.settings.minio_bucket,
+                asset_keys,
+            )
+            self.record(
+                "validator",
+                None,
+                f"index.html ({len(html.encode())} bytes), assets={game_assets.required_paths}",
+                "PASS" if not errors else "FAIL\n" + "\n".join(errors),
+            )
+            if not errors:
+                break
+            if repairs >= MAX_REPAIRS:
+                raise TaskFailed(
+                    f"validator: still failing after {MAX_REPAIRS} repairs: " + "; ".join(errors)
+                )
+            repairs += 1
+            self.begin("repair")
+            repair = (
+                "\n\nYour previous index.html failed validation. "
+                "Return a fixed, complete document. "
+                "Errors:\n- " + "\n- ".join(errors)
+            )
+            html = self.call_llm(
+                "repair", implementer_system, game_assets.instructions + repair, strip_fences
+            )
+
+        self.begin("packer")
+        self.pack(spec, html, game_assets)
+
+    def plan_single_asset(
+        self, prompt: str, asset: Asset | None
+    ) -> tuple[dict[str, str], _GameAssets]:
         asset_key = asset.storage_key if asset else None
         asset_path = ASSET_PATH if asset_key else None
-        asset_paths = [asset_path] if asset_path else []
-
-        self.begin("planner")
         planner_system = (
             PLANNER_SYSTEM + ASSET_RECOLOR_INSTRUCTIONS if asset_key else PLANNER_SYSTEM
         )
@@ -397,53 +475,100 @@ class _Run:
                 base_png = self.read_asset(asset_key)
         prepared = prepare_png(base_png, treatment, colors) if base_png is not None else None
         variants = prepared.variants if prepared else ()
-        if variants:
-            asset_paths = [variant.path for variant in variants]
-        implementer_system = IMPLEMENTER_SYSTEM + (
-            RECOLORED_PLAYER_INSTRUCTION if variants else ORIGINAL_PLAYER_INSTRUCTION
-        )
+        files: dict[str, tuple[str, bytes | None]] = {}
+        if asset_key:
+            files[ASSET_PATH] = (asset_key, prepared.png if prepared else None)
+            files.update({variant.path: (asset_key, variant.png) for variant in variants})
+        required_paths = [variant.path for variant in variants] if variants else list(files)
         if self.image_url is not None and prepared is not None and prepared.png is not base_png:
             self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(
                 vision_png(prepared.png)
             ).decode("ascii")
 
-        self.begin("implementer")
-        html = self.call_llm(
-            "implementer",
-            implementer_system,
-            implementer_prompt(spec, prompt, asset_path, variants, None),
-            strip_fences,
+        return spec, _GameAssets(
+            files,
+            required_paths,
+            implementer_prompt(spec, prompt, asset_path, variants),
+            prepared.summary if prepared else "",
         )
 
-        repairs = 0
-        while True:
-            self.begin("validator")
-            errors = validate_bundle(
-                html, asset_paths, self.storage, self.settings.minio_bucket, asset_key
-            )
-            self.record(
-                "validator",
-                None,
-                f"index.html ({len(html.encode())} bytes), assets={asset_paths}",
-                "PASS" if not errors else "FAIL\n" + "\n".join(errors),
-            )
-            if not errors:
-                break
-            if repairs >= MAX_REPAIRS:
-                raise TaskFailed(
-                    f"validator: still failing after {MAX_REPAIRS} repairs: " + "; ".join(errors)
-                )
-            repairs += 1
-            self.begin("repair")
-            html = self.call_llm(
-                "repair",
-                implementer_system,
-                implementer_prompt(spec, prompt, asset_path, variants, errors),
-                strip_fences,
-            )
+    def plan_numbered_assets(
+        self, prompt: str, assets: list[tuple[int, Asset]]
+    ) -> tuple[dict[str, str], _GameAssets]:
+        originals = dict(assets)
+        previews: dict[int, bytes] = {}
+        if self.settings.llm_vision:
+            previews = {number: self.read_png(asset) for number, asset in assets}
+            sheet = vision_contact_sheet(list(previews.items()))
+            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(sheet).decode("ascii")
 
-        self.begin("packer")
-        self.pack(spec, html, asset_key, prepared)
+        def parse(raw: str) -> tuple[dict[str, str], list[ImageChoice]]:
+            data = json.loads(strip_fences(raw))
+            if not isinstance(data, dict):
+                raise ValueError("spec must be a JSON object")
+            spec = _spec_fields(data)
+            choices = parse_image_choices(
+                data.get("assets"), prompt, set(originals), self.settings.llm_vision
+            )
+            return spec, [
+                ImageChoice(number, usage, treatment, _parse_asset_colors(colors, prompt, number))
+                for number, usage, treatment, colors in choices
+            ]
+
+        numbers = ", ".join(f"Image {number}" for number in originals)
+        vision_instructions = (
+            " Describe each selected image's visible subject by its number on the contact sheet."
+            if self.settings.llm_vision
+            else " Use the creator's descriptions and image numbers to plan the assets."
+        )
+        spec, choices = self.call_llm(
+            "planner",
+            PLANNER_SYSTEM
+            + ASSET_RECOLOR_INSTRUCTIONS
+            + MULTI_ASSET_INSTRUCTIONS
+            + vision_instructions,
+            f"Available images in upload order: {numbers}\nCreator idea:\n{prompt}",
+            parse,
+        )
+        # The implementer and repairs use the same explicit mapping to prepared files.
+        self.image_url = None
+        files: dict[str, tuple[str, bytes | None]] = {}
+        required_paths: list[str] = []
+        summaries: list[str] = []
+        variants_by_path: list[str] = []
+        for choice in choices:
+            asset = originals[choice.number]
+            base = previews.pop(choice.number, None) or self.read_png(asset)
+            prepared = prepare_png(base, choice.treatment, choice.colors)
+            files[choice.path] = (asset.storage_key, prepared.png)
+            summaries.append(f"图 {choice.number} · {prepared.summary}")
+            for variant in prepared.variants:
+                path = variant.path_for(choice.path)
+                files[path] = (asset.storage_key, variant.png)
+                required_paths.append(path)
+                variants_by_path.append(f"Image {choice.number}, {variant.color}: {path}")
+            if not prepared.variants:
+                required_paths.append(choice.path)
+
+        instructions = "\n\n".join(
+            [
+                implementer_prompt(spec, prompt, None, ()),
+                "Numbered assets from the planner. Load the literal relative paths by exact name "
+                "and render each required image visibly in its assigned role during play:\n"
+                + image_instructions(choices),
+                "Required image paths: " + ", ".join(required_paths),
+            ]
+        )
+        if variants_by_path:
+            instructions += (
+                "\n\nUse these pre-recolored PNGs visibly for the matching requested colors:\n"
+                + "\n".join(variants_by_path)
+            )
+        return spec, _GameAssets(files, required_paths, instructions, "\n".join(summaries))
+
+    def read_png(self, asset: Asset) -> bytes:
+        raw = self.read_asset(asset.storage_key)
+        return raw if asset.mime_type == "image/png" else normalize_to_png(raw)
 
     def read_asset(self, key: str) -> bytes:
         response = self.storage.get_object(self.settings.minio_bucket, key)
@@ -453,9 +578,7 @@ class _Run:
             response.close()
             response.release_conn()
 
-    def pack(
-        self, spec: dict[str, str], html: str, asset_key: str | None, prepared: PreparedAsset | None
-    ) -> None:
+    def pack(self, spec: dict[str, str], html: str, assets: _GameAssets) -> None:
         """Upload the bundle, then write the version and game metadata.
 
         Exactly one ``packer`` agent_step is recorded on success and on every failure
@@ -464,39 +587,31 @@ class _Run:
         version_id = uuid4()
         prefix = f"games/{self.task.game_id}/{version_id}"
         try:
-            summary = self._pack_bundle(spec, html, asset_key, prepared, version_id, prefix)
+            summary = self._pack_bundle(spec, html, assets, version_id, prefix)
         except TaskFailed as exc:
             self.record("packer", None, prefix, f"FAILED: {exc}")
             raise
         self.record(
-            "packer", None, prefix, f"{prepared.summary}\n{summary}" if prepared else summary
+            "packer", None, prefix, f"{assets.summary}\n{summary}" if assets.summary else summary
         )
 
     def _pack_bundle(
         self,
         spec: dict[str, str],
         html: str,
-        asset_key: str | None,
-        prepared: PreparedAsset | None,
+        game_assets: _GameAssets,
         version_id: UUID,
         prefix: str,
     ) -> str:
         game = self.db.get(Game, self.task.game_id)
         if game is None:
             raise TaskFailed("packer: game row disappeared")
-        assets: list[str] = []
         uploaded: list[str] = []
         try:
-            if asset_key:
-                image = prepared.png if prepared is not None else self.read_asset(asset_key)
-                self._put(f"{prefix}/{ASSET_PATH}", image, "image/png")
-                uploaded.append(f"{prefix}/{ASSET_PATH}")
-                assets.append(ASSET_PATH)
-            if prepared:
-                for variant in prepared.variants:
-                    self._put(f"{prefix}/{variant.path}", variant.png, "image/png")
-                    uploaded.append(f"{prefix}/{variant.path}")
-                    assets.append(variant.path)
+            for path, (key, png) in game_assets.files.items():
+                image = png if png is not None else self.read_asset(key)
+                self._put(f"{prefix}/{path}", image, "image/png")
+                uploaded.append(f"{prefix}/{path}")
             self._put(f"{prefix}/index.html", html.encode(), "text/html; charset=utf-8")
             uploaded.append(f"{prefix}/index.html")
             manifest = {
@@ -504,7 +619,7 @@ class _Run:
                 "entry": "index.html",
                 "title": spec["title"],
                 "hint": spec["hint"],
-                "assets": assets,
+                "assets": list(game_assets.files),
                 "postMessage": True,
             }
             # Manifest last: its presence implies the rest of the bundle is complete.
@@ -530,7 +645,8 @@ class _Run:
         game.title = spec["title"][:200]
         game.description = spec["hint"]
         game.tags = ["AI 生成"]
-        game.cover_key = f"{prefix}/{ASSET_PATH}" if asset_key else None
+        first_image = next(iter(game_assets.files), None)
+        game.cover_key = f"{prefix}/{first_image}" if first_image else None
         self.task.status = "succeeded"
         self.task.error_summary = None
         self.db.commit()
@@ -611,14 +727,26 @@ def _process_task(
 
         # Inputs belong to the task, never to the game row.
         prompt = task.prompt
-        asset = None
-        if task.input_asset_key:
-            asset = db.execute(
-                select(Asset).where(Asset.storage_key == task.input_asset_key)
-            ).scalar_one_or_none()
+        assets = [
+            (number, asset)
+            for number, asset in db.execute(
+                select(GenerationTaskAsset.asset_number, Asset)
+                .join(Asset, GenerationTaskAsset.asset_id == Asset.id)
+                .where(GenerationTaskAsset.task_id == task.id, Asset.user_id == task.creator_id)
+                .order_by(GenerationTaskAsset.asset_number)
+            ).tuples()
+        ]
+        if not assets and task.input_asset_key:
+            legacy = db.scalar(
+                select(Asset).where(
+                    Asset.storage_key == task.input_asset_key, Asset.user_id == task.creator_id
+                )
+            )
+            if legacy:
+                assets.append((1, legacy))
 
         try:
-            _Run(db, task, storage, settings, llm, model_name).run(prompt, asset)
+            _Run(db, task, storage, settings, llm, model_name).run(prompt, assets)
         except Exception as exc:
             db.rollback()
             current = db.get(GenerationTask, task_id)

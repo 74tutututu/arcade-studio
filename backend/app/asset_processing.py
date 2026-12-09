@@ -3,7 +3,7 @@
 from dataclasses import dataclass, replace
 from io import BytesIO
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 TRIM_WHITE_BORDER = "trim_white_border"
 _UPLOAD_FORMATS = {
@@ -42,6 +42,31 @@ def vision_png(original: bytes) -> bytes:
         output = BytesIO()
         preview.save(output, format="PNG")
         return output.getvalue()
+
+
+def vision_contact_sheet(images: list[tuple[int, bytes]]) -> bytes:
+    """Combine all numbered inputs into one bounded, model-only PNG."""
+    width, height = 256, 240
+    columns = min(3, len(images))
+    rows = (len(images) + columns - 1) // columns
+    sheet = Image.new("RGB", (columns * width, rows * height), "#e2e8f0")
+    draw = ImageDraw.Draw(sheet)
+    label_font = ImageFont.load_default(size=22)
+    for index, (number, png) in enumerate(images):
+        x, y = index % columns * width, index // columns * height
+        draw.rectangle((x + 4, y + 4, x + width - 5, y + height - 5), fill="#f8fafc")
+        draw.text((x + 12, y + 7), f"Image {number}", font=label_font, fill="#0f172a")
+        with Image.open(BytesIO(vision_png(png)), formats=["PNG"]) as image:
+            preview = ImageOps.exif_transpose(image).convert("RGBA")
+            preview.thumbnail((width - 24, height - 49), Image.Resampling.LANCZOS)
+            sheet.paste(
+                preview,
+                (x + (width - preview.width) // 2, y + 39 + (height - 49 - preview.height) // 2),
+                preview,
+            )
+    output = BytesIO()
+    sheet.save(output, format="PNG")
+    return output.getvalue()
 
 
 def validate_upload(raw: bytes, suffix: str) -> tuple[str, str]:
@@ -91,9 +116,12 @@ class RecoloredAsset:
     color: str
     png: bytes
 
+    def path_for(self, base_path: str) -> str:
+        return f"{base_path.removesuffix('.png')}-{self.color[1:]}.png"
+
     @property
     def path(self) -> str:
-        return f"assets/player-{self.color[1:]}.png"
+        return self.path_for("assets/player.png")
 
 
 @dataclass(frozen=True)

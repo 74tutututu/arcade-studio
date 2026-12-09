@@ -53,7 +53,7 @@ flowchart LR
 
 ## 2. 数据模型
 
-七张业务表由 `backend/migrations/versions/0001_initial_schema.py` 建立，`0002_task_inputs.py` 给任务表补上 `prompt`、`input_asset_key`。
+七张业务表由 `backend/migrations/versions/0001_initial_schema.py` 建立，`0002_task_inputs.py` 给任务表补上 `prompt`、`input_asset_key`，`0003_task_assets.py` 记录每个任务的素材编号、原文件名和原件关联。
 
 ```mermaid
 erDiagram
@@ -64,6 +64,8 @@ erDiagram
     games ||--o{ game_versions : "版本"
     games ||--o{ generation_tasks : "生成于"
     generation_tasks ||--o{ agent_steps : "步骤日志"
+    generation_tasks ||--o{ generation_task_assets : "素材编号"
+    assets ||--o{ generation_task_assets : "私有原件"
 ```
 
 | 表 | 字段（用途） |
@@ -74,13 +76,14 @@ erDiagram
 | `games` | `id`、`owner_id`、`title`、`description`、`tags text[]`、`cover_key`（封面对象键）、`created_at` |
 | `game_versions` | `id`、`game_id`、`manifest_key`、`status ∈ {draft, published}`、`created_at`；**部分唯一索引** `ux_game_versions_published_game (game_id) WHERE status = 'published'` |
 | `generation_tasks` | `id`、`game_id`、`creator_id`、`prompt`、`input_asset_key`、`status ∈ {pending, running, succeeded, failed}`、`current_step`、`error_summary`、`created_at`、`updated_at`（同时充当租约时间戳） |
+| `generation_task_assets` | `task_id`、`asset_number`（1–5，与 `task_id` 一起作为主键）、`asset_id`、`filename` |
 | `agent_steps` | `id`、`task_id`、`step_name`、`model`、`input_summary` / `output_summary`（各截断到 2000 字符）、`created_at` |
 
 **`games` / `game_versions` / `generation_tasks` 的关系**
 
 - `games` 是"这个游戏是什么"：标题、简介、标签、封面。一个游戏有多行版本，但只有一行的 `status='published'`。
 - `game_versions` 是"一次具体产物"：`manifest_key` 指向对象存储里那一版的 `manifest.json`。预览和 Play 加载的都是版本，不是游戏抽象。
-- `generation_tasks` 是"这次生成做了什么"：输入（`prompt` + `input_asset_key`）属于任务，不寄生在 `games` 上；`games` 行在创建任务时只是占位（`title='生成中'`），packer 成功后才写入生成的元信息。
+- `generation_tasks` 是"这次生成做了什么"：创意和有序的素材关联都属于任务，历史单图通过 `input_asset_key` 查找原件；`games` 行在创建任务时只是占位（`title='生成中'`），packer 成功后才写入生成的元信息。
 - 关系是 `games 1—N game_versions`、`games 1—N generation_tasks`、`generation_tasks 1—N agent_steps`。一个游戏可以有多轮生成（S3 里"改成 5 条鱼再生成一次"就是同一个创作者的第二款游戏/第二次任务）。
 - 部分唯一索引让"一游戏仅一个 published 版本"由数据库保证，而不是靠应用层自觉；发布时先删旧 published 行再提升新行，顺序上永不撞索引。
 
@@ -101,8 +104,8 @@ erDiagram
 | GET | `/api/games` | 无 | 只返回有 `published` 版本的游戏；卡片含标题、简介、标签、封面、作者邮箱、发布时间（取 `game_versions.created_at`） |
 | GET | `/api/games/:game_id` | 无 | 额外返回 `manifest_url`；无 published 版本或不存在 → `404` |
 | GET | `/api/games/:game_id/versions/:version_id` | 必须 + 所有者 | 所有者预览草稿；非所有者或不匹配一律 `404`（不泄露存在性） |
-| POST | `/api/tasks` | 必须 | `multipart/form-data` 传 `prompt` 和单张 PNG、JPEG 或静态 WebP `file`。创意为空或图片无效时返回 `400`，成功返回 `201 {task_id}`。 |
-| GET | `/api/tasks/:id` | 必须 + 创建者 | 返回状态、`current_step`、`error_summary`、全部 `steps`、`version_id/version_status`、`preview_manifest_url`；他人任务 `404` |
+| POST | `/api/tasks` | 必须 | `multipart/form-data` 传 `prompt`，重复 `file` 字段提交 1–5 张 PNG、JPEG 或静态 WebP，可重复 `asset_numbers` 指定对应的递增编号。整批验证成功返回 `201 {task_id}`；无效批次返回 `400`。 |
+| GET | `/api/tasks/:id` | 必须 + 创建者 | 返回状态、`current_step`、`error_summary`、全部 `steps`、按编号排序的 `assets`、`version_id/version_status`、`preview_manifest_url`；他人任务 `404` |
 | POST | `/api/games/:game_id/publish` | 必须 + 所有者 | 提升最新草稿为 published；无草稿 `409`、产物对象缺失 `409`、非所有者 `403` |
 
 注意：任务详情里的版本信息取该游戏"最新创建的版本（无论状态）"，所以发布之后 Create 页面仍能拿着同一个版本编号继续预览（S4 的要求）。
@@ -193,7 +196,7 @@ arcade-games/
 | 面 | 当前做法 | 边界/局限 |
 |---|---|---|
 | 生成代码执行 | `sandbox="allow-scripts"` iframe，无 `allow-same-origin`、无 `allow-top-navigation`；宿主校验消息来源 | 沙箱隔离的是宿主权限，**不隔离网络**：游戏代码理论上可以发起跨域请求。目前靠运行时契约（自包含、无外部请求）+ 校验器 + 人工预览约束，未加 CSP |
-| 上传素材 | 允许单张 PNG、JPEG 或静态 WebP，限制 5 MB 和 1600 万像素。服务端解码、核对实际格式与后缀，使用 UUID 和实际格式存储原件。APNG 逐帧解码，按画布面积累计最多校验 6400 万像素。 | 模型和游戏包使用 PNG。模型预览长边最多 768 像素、PNG 字节数最多 250 万。JPEG 转换时校正方向，WebP 转换时保留透明度。当前没有图片病毒扫描。 |
+| 上传素材 | 每任务允许 1–5 张 PNG、JPEG 或静态 WebP，每张限制 5 MB 和 1600 万像素。服务端解码、核对实际格式与后缀，使用 UUID 和实际格式存储原件。APNG 逐帧解码，按画布面积累计最多校验 6400 万像素。 | 模型和游戏包使用 PNG。单图模型预览长边最多 768 像素、PNG 字节数最多 250 万。多图使用最长边 768 像素的编号拼图，打包时只写入被选中的独立游戏素材。JPEG 转换时校正方向，WebP 转换时保留透明度。当前没有图片病毒扫描。 |
 | Prompt injection | 创作者文本只作为 user message 的**数据**进入 planner；模型没有任何工具、文件系统或网络访问，拿不到 API key、数据库或对象存储凭据；它的输出还要过确定性校验器，最后在沙箱里运行 | 模型仍可能把"忽略上面的规则"之类的话写进 HTML 或玩法里；产物层没有内容审核，见第 11 节 |
 | 密钥 | provider key、MinIO 密钥、session secret 只在后端进程的 `Settings` 里；前端只拿到 `minio_public_endpoint` 拼出的公开 URL；仓库只有 `.env.example` 占位符 | Compose 默认值就是占位值，真实 key 放被忽略的 `.env` |
 | 对象存储 | bucket 策略只放行 `games/*` 的匿名 `s3:GetObject`；`assets/*`（原始素材）与 bucket 列表保持私有；写入只有后端凭据能做 | 策略是全量覆盖式设置，`initialize_bucket` 每次启动重写；没有按目录拒绝写入的显式 Deny（匿名写本来就无权限） |

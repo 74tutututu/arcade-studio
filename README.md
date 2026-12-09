@@ -1,6 +1,6 @@
 # Arcade Studio · AI 互动游戏平台
 
-创作者描述玩法并上传一张图片。后台多 Agent 生成可玩的小游戏，创作者确认预览后可发布。访客从首页点开卡片，浏览器从对象存储动态加载游戏。
+创作者描述玩法并上传 1–5 张图片。后台多 Agent 生成可玩的小游戏，创作者确认预览后可发布。访客从首页点开卡片，浏览器从对象存储动态加载游戏。
 
 当前状态：S1–S4 四个故事全部实现并通过验收，五服务 Compose 一条命令起全套，首次启动自动建表、建 bucket、写入三款已发布示例游戏（其中「猫接鱼」来自一次真实 Create 流程）。
 
@@ -58,7 +58,9 @@ docker stop worker-mock && docker compose start worker
 
 mock 模型只从创意里读出"几条鱼/多少秒"，然后返回固定的接鱼游戏模板——它是一个确定性替身，不是真模型。边界写在 [docs/system-design.md 第 11 节](docs/system-design.md#11-已知问题与局部-mock-边界)，生成记录里 `agent_steps.model` 会是 `mock`。
 
-Create 支持单张 PNG、JPEG（`.jpg` 或 `.jpeg`）或静态 WebP，最大 5 MB、1600 万像素。APNG 会逐帧校验，所有帧按画布面积累计最多 6400 万像素。原始上传保存在 MinIO 私有路径。JPEG 会按照片方向转换为 PNG，静态 WebP 转换时保留透明度。
+Create 支持一次混合上传 1–5 张 PNG、JPEG（`.jpg` 或 `.jpeg`）和静态 WebP，每张最多 5 MB、1600 万像素。APNG 会逐帧校验，所有帧按画布面积累计最多 6400 万像素。可在创意里写「图 1 做主角、图 2 做背景、图 3 做道具」。移除一张图时其他编号保持不变，任务页可查看提交时的编号。
+
+每张原件独立保存在 MinIO 私有路径。JPEG 会按照片方向转换为 PNG，静态 WebP 转换时保留透明度。视觉开启时，模型通过一张编号拼图规划多图用途，游戏包使用各自的 PNG；单张图沿用 `assets/player.png`。
 
 使用支持图片输入的模型时，在 `.env` 设置 `LLM_VISION=true` 并重新创建 worker。worker 以 PNG 内联图片到模型请求，本地 MinIO 无需对公网开放。模型预览长边最多 768 像素、PNG 字节数最多 250 万。游戏使用打包后的素材及其相对路径。纯文本模型保持 `LLM_VISION=false`。
 

@@ -230,6 +230,20 @@ function TaskDetail() {
               )}
             </section>
 
+            {task.assets?.length ? (
+              <section className="mt-6 rounded-xl border border-stone-800 bg-stone-900 px-5 py-4">
+                <h2 className="text-sm font-semibold">本次上传的素材</h2>
+                <ul className="mt-2 flex flex-wrap gap-2">
+                  {task.assets.map(({ number, filename }) => (
+                    <li key={number} className="max-w-full break-words rounded bg-stone-950 px-2 py-1 text-xs text-stone-300">
+                      <span className="font-medium text-lime-300">图 {number}</span>
+                      {filename && ` · ${filename}`}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+
             {task.status === 'failed' && (
               <section className="mt-6 rounded-xl border border-red-900/60 bg-red-950/30 p-5">
                 <h2 className="font-semibold text-red-300">生成失败</h2>

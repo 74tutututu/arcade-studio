@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    SmallInteger,
     String,
     Text,
     func,
@@ -101,6 +102,20 @@ class GenerationTask(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class GenerationTaskAsset(Base):
+    __tablename__ = "generation_task_assets"
+    __table_args__ = (
+        CheckConstraint("asset_number BETWEEN 1 AND 5", name="ck_task_assets_number"),
+    )
+
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("generation_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    asset_number: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    asset_id: Mapped[UUID] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"))
+    filename: Mapped[str] = mapped_column(Text)
 
 
 class AgentStep(Base):

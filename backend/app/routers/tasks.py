@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from pathlib import PurePath
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -14,9 +15,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
 from app.asset_processing import validate_upload
+from app.asset_selection import MAX_TASK_ASSETS, mentioned_assets
 from app.config import Settings
 from app.deps import get_session, get_settings, get_storage
-from app.models import AgentStep, Asset, Game, GameVersion, GenerationTask, User
+from app.models import (
+    AgentStep,
+    Asset,
+    Game,
+    GameVersion,
+    GenerationTask,
+    GenerationTaskAsset,
+    User,
+)
 from app.routers.auth import get_current_user
 from app.storage import public_url
 
@@ -24,6 +34,7 @@ router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 _MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 _PLACEHOLDER_TITLE = "生成中"
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -39,6 +50,11 @@ class AgentStepOut(BaseModel):
     output_summary: str
 
 
+class TaskAssetOut(BaseModel):
+    number: int
+    filename: str | None
+
+
 class TaskOut(BaseModel):
     id: UUID
     status: str
@@ -46,6 +62,7 @@ class TaskOut(BaseModel):
     error_summary: str | None
     game_id: UUID
     steps: list[AgentStepOut]
+    assets: list[TaskAssetOut]
     # The task's version once packer has written one, whatever its status. The
     # Create flow needs this to preview the result and to tell "already
     # published" apart from "still a draft" after a page reload.
@@ -69,33 +86,52 @@ class CreateTaskOut(BaseModel):
 @router.post("", response_model=CreateTaskOut, status_code=201)
 def create_task(
     prompt: Annotated[str, Form()],
-    file: Annotated[UploadFile, File()],
+    file: Annotated[list[UploadFile], File()],
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[DbSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
     storage: Annotated[Minio, Depends(get_storage)],
+    asset_numbers: Annotated[list[int] | None, Form()] = None,
 ) -> CreateTaskOut:
     prompt = prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt must not be empty")
-    filename = file.filename or "未命名文件"
-    raw = file.file.read(_MAX_FILE_BYTES + 1)
-    if len(raw) > _MAX_FILE_BYTES:
-        raise HTTPException(status_code=400, detail=f"{filename}：文件大小不能超过 5 MB")
-    try:
-        mime_type, suffix = validate_upload(raw, PurePath(filename).suffix.lower())
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"{filename}：{exc}") from exc
+    if not 1 <= len(file) <= MAX_TASK_ASSETS:
+        names = "、".join(upload.filename or "未命名文件" for upload in file[MAX_TASK_ASSETS:])
+        raise HTTPException(status_code=400, detail=f"每次上传 1–5 张图片。超出数量上限：{names}")
+    numbers = asset_numbers if asset_numbers is not None else list(range(1, len(file) + 1))
+    if (
+        len(numbers) != len(file)
+        or numbers != sorted(set(numbers))
+        or not (1 <= numbers[0] <= numbers[-1] <= MAX_TASK_ASSETS)
+    ):
+        raise HTTPException(
+            status_code=400, detail="素材编号必须按 1–5 的顺序提交，每个编号只能使用一次"
+        )
+    missing = mentioned_assets(prompt) - set(numbers)
+    if missing:
+        labels = "、".join(f"图 {number}" for number in sorted(missing))
+        raise HTTPException(status_code=400, detail=f"创意引用了未上传的素材：{labels}")
 
-    asset_id = uuid4()
-    storage_key = f"assets/{asset_id}{suffix}"
-    asset = Asset(
-        id=asset_id,
-        user_id=current_user.id,
-        storage_key=storage_key,
-        mime_type=mime_type,
-        size_bytes=len(raw),
-    )
+    uploads: list[tuple[int, str, Asset, bytes]] = []
+    for number, upload in zip(numbers, file, strict=True):
+        filename = upload.filename or "未命名文件"
+        raw = upload.file.read(_MAX_FILE_BYTES + 1)
+        if len(raw) > _MAX_FILE_BYTES:
+            raise HTTPException(status_code=400, detail=f"{filename}：文件大小不能超过 5 MB")
+        try:
+            mime_type, suffix = validate_upload(raw, PurePath(filename).suffix.lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"{filename}：{exc}") from exc
+        asset_id = uuid4()
+        asset = Asset(
+            id=asset_id,
+            user_id=current_user.id,
+            storage_key=f"assets/{asset_id}{suffix}",
+            mime_type=mime_type,
+            size_bytes=len(raw),
+        )
+        uploads.append((number, filename, asset, raw))
     # The game row starts as a placeholder; packer fills in the generated metadata.
     game = Game(
         owner_id=current_user.id,
@@ -104,29 +140,46 @@ def create_task(
         tags=[],
         cover_key=None,
     )
-    db.add_all([asset, game])
+    db.add_all([game, *(asset for _, _, asset, _ in uploads)])
     db.flush()
-
-    storage.put_object(
-        settings.minio_bucket,
-        storage_key,
-        io.BytesIO(raw),
-        length=len(raw),
-        content_type=mime_type,
-    )
 
     # The task owns its inputs; nothing about them is inferred from the game row.
     task = GenerationTask(
         game_id=game.id,
         creator_id=current_user.id,
         prompt=prompt,
-        input_asset_key=storage_key,
+        input_asset_key=uploads[0][2].storage_key if len(uploads) == 1 else None,
         status="pending",
     )
     db.add(task)
     db.flush()
+    task_id = task.id
+    attempted_keys: list[str] = []
+    try:
+        for number, filename, asset, raw in uploads:
+            db.add(
+                GenerationTaskAsset(
+                    task_id=task_id, asset_number=number, asset_id=asset.id, filename=filename
+                )
+            )
+            attempted_keys.append(asset.storage_key)
+            storage.put_object(
+                settings.minio_bucket,
+                asset.storage_key,
+                io.BytesIO(raw),
+                length=len(raw),
+                content_type=asset.mime_type,
+            )
+        db.commit()
+    except Exception:
+        for key in attempted_keys:
+            try:
+                storage.remove_object(settings.minio_bucket, key)
+            except Exception:
+                logger.exception("Could not clean up task upload %s", key)
+        raise
 
-    return CreateTaskOut(task_id=task.id)
+    return CreateTaskOut(task_id=task_id)
 
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -160,7 +213,19 @@ def get_task(
         .limit(1)
     ).scalar_one_or_none()
 
+    assets = [
+        TaskAssetOut(number=row.asset_number, filename=row.filename)
+        for row in db.scalars(
+            select(GenerationTaskAsset)
+            .where(GenerationTaskAsset.task_id == task.id)
+            .order_by(GenerationTaskAsset.asset_number)
+        )
+    ]
+    if not assets and task.input_asset_key:
+        assets.append(TaskAssetOut(number=1, filename=None))
+
     return TaskOut(
+        assets=assets,
         id=task.id,
         status=task.status,
         current_step=task.current_step,

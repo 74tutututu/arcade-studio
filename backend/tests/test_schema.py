@@ -30,6 +30,7 @@ def test_migrations_install_spec_schema_and_can_run_again(migrated_database):
             "created_at",
             "updated_at",
         },
+        "generation_task_assets": {"task_id", "asset_number", "asset_id", "filename"},
         "agent_steps": {
             "id",
             "task_id",

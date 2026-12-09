@@ -24,7 +24,7 @@ from app import asset_processing
 from app.config import Settings
 from app.llm.client import MOCK_SPEC_JSON, MOCK_VALID_HTML, MockLLMClient
 from app.main import create_app
-from app.models import Asset, Game, GameVersion, GenerationTask
+from app.models import Asset, Game, GameVersion, GenerationTask, GenerationTaskAsset
 from app.storage import create_storage_client
 from app.worker import claim_next_task, process_task
 
@@ -137,7 +137,15 @@ def _run(env, task_id: str, llm, storage=None) -> str:
         task = db.get(GenerationTask, UUID(task_id))
         assert task is not None
         prefixes.append(f"games/{task.game_id}/")
-        prefixes.append(task.input_asset_key)
+        if task.input_asset_key:
+            prefixes.append(task.input_asset_key)
+        prefixes.extend(
+            db.scalars(
+                select(Asset.storage_key)
+                .join(GenerationTaskAsset)
+                .where(GenerationTaskAsset.task_id == task.id)
+            )
+        )
     return process_task(
         UUID(task_id),
         session_factory=factory,
@@ -751,7 +759,11 @@ def test_task_succeeds_with_draft_version_and_bundle_in_storage(env):
     # H3: the task detail carries a preview handle for the Create flow.
     assert detail["draft_version_id"] == str(version_id)
     assert detail["preview_manifest_url"].endswith(manifest_key)
-    assert detail["preview_manifest_url"].startswith("http://localhost:9000")
+    public_endpoint = str(settings.minio_public_endpoint).rstrip("/")
+    assert (
+        detail["preview_manifest_url"]
+        == f"{public_endpoint}/{settings.minio_bucket}/{manifest_key}"
+    )
 
     bucket = settings.minio_bucket
     manifest = json.loads(storage.get_object(bucket, manifest_key).read())
@@ -961,3 +973,246 @@ def test_other_user_cannot_view_task(env):
     assert stranger.get(f"/api/tasks/{task_id}").status_code == 404
     assert TestClient(app).get(f"/api/tasks/{task_id}").status_code == 401
     assert owner.get(f"/api/tasks/{uuid4()}").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("invalid", "filename"),
+    [
+        (("corrupt.jpg", b"not an image", "image/jpeg"), "corrupt.jpg"),
+        (("fake.webp", _png(), "image/webp"), "fake.webp"),
+        (("big.png", b"\0" * (FIVE_MB + 1), "image/png"), "big.png"),
+        (None, "sixth.png"),
+    ],
+    ids=["corrupt", "wrong-format", "oversize", "too-many"],
+)
+def test_invalid_batch_preserves_storage_and_creates_no_task(env, invalid, filename):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+
+    def snapshot():
+        with factory() as db:
+            ids = [set(db.scalars(select(model.id))) for model in (Asset, Game, GenerationTask)]
+        objects = {
+            obj.object_name
+            for obj in storage.list_objects(settings.minio_bucket, prefix="assets/", recursive=True)
+        }
+        return ids, objects
+
+    before = snapshot()
+    files = [("file", ("cat.png", _png(), "image/png"))]
+    if invalid:
+        files.append(("file", invalid))
+    else:
+        files *= 5
+        files.append(("file", ("sixth.png", _png(), "image/png")))
+    response = client.post("/api/tasks", data={"prompt": CAT_PROMPT}, files=files)
+    assert response.status_code == 400
+    assert filename in response.json()["detail"]
+    assert snapshot() == before
+
+
+def test_second_upload_failure_rolls_back_batch_and_removes_objects(env, monkeypatch):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    put = storage.put_object
+    attempted = []
+
+    def write_one_then_fail(bucket, key, *args, **kwargs):
+        attempted.append(key)
+        if len(attempted) == 2:
+            raise OSError("second upload failed")
+        return put(bucket, key, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "put_object", write_one_then_fail)
+    from app.deps import get_storage
+
+    app.dependency_overrides[get_storage] = lambda: storage
+    with pytest.raises(OSError, match="second upload failed"):
+        upload = ("file", ("cat.png", _png(), "image/png"))
+        client.post("/api/tasks", data={"prompt": CAT_PROMPT}, files=[upload, upload])
+    with factory() as db:
+        assert not any(
+            db.scalars(select(model.id)).first() for model in (Asset, Game, GenerationTask)
+        )
+    for key in attempted:
+        assert not list(storage.list_objects(settings.minio_bucket, prefix=key))
+
+
+@pytest.mark.parametrize("vision", [True, False])
+def test_numbered_images_keep_order_prepare_each_png_and_repair_missing_reference(env, vision):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    settings.llm_vision = vision
+    png = _png(10, 10, white_border=2)
+    jpeg = BytesIO()
+    Image.new("RGB", (20, 12), "navy").save(jpeg, "JPEG")
+    webp = BytesIO()
+    Image.new("RGBA", (9, 9), (0, 0, 0, 0)).save(webp, "WEBP", lossless=True)
+    inputs = [
+        ("cat.png", png, "image/png"),
+        ("sky.jpg", jpeg.getvalue(), "image/jpeg"),
+        ("prop.webp", webp.getvalue(), "image/webp"),
+    ]
+    missing = client.post(
+        "/api/tasks",
+        data={"prompt": "图 2 做背景", "asset_numbers": ["1", "3", "5"]},
+        files=[("file", item) for item in inputs],
+    )
+    assert missing.status_code == 400
+    assert "图 2" in missing.json()["detail"]
+    assert _count_tasks(factory) == 0
+
+    response = client.post(
+        "/api/tasks",
+        data={
+            "prompt": "图 1 当猫主角，图 3 做整张背景，保留边框。",
+            "asset_numbers": ["1", "3", "5"],
+        },
+        files=[("file", item) for item in inputs],
+    )
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert client.get(f"/api/tasks/{task_id}").json()["assets"] == [
+        {"number": number, "filename": file[0]}
+        for number, file in zip((1, 3, 5), inputs, strict=True)
+    ]
+
+    class Model:
+        def generate(self, system, prompt, *, image_url=None):
+            if "planner agent" in system:
+                assert "Image 1, Image 3, Image 5" in prompt
+                assert bool(image_url) is vision
+                if image_url:
+                    with Image.open(BytesIO(base64.b64decode(image_url.split(",", 1)[1]))) as sheet:
+                        assert sheet.size == (768, 240)
+                return json.dumps(
+                    {
+                        **json.loads(MOCK_SPEC_JSON),
+                        "assets": [
+                            {"number": 3, "usage": "whole sky behind gameplay"},
+                            {"number": 1, "usage": "cat player", "treatment": "trim_white_border"},
+                        ],
+                    }
+                )
+            assert image_url is None
+            assert "assets/image-1.png" in prompt
+            assert "assets/image-3.png" in prompt
+            assert "assets/image-5.png" not in prompt
+            html = MOCK_VALID_HTML.replace("assets/player.png", "assets/image-1.png")
+            if "failed validation" in prompt:
+                assert "never references the declared asset assets/image-3.png" in prompt
+                return html.replace("</body>", '<img src="assets/image-3.png"></body>')
+            return html + "<!-- assets/image-3.png -->"
+
+    assert _run(env, task_id, Model()) == "succeeded"
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert [s["step_name"] for s in detail["steps"]].count("repair") == 1
+    with factory() as db:
+        originals = (
+            db.execute(
+                select(Asset)
+                .join(GenerationTaskAsset)
+                .where(GenerationTaskAsset.task_id == UUID(task_id))
+                .order_by(GenerationTaskAsset.asset_number)
+            )
+            .scalars()
+            .all()
+        )
+        for original, (_, raw, mime) in zip(originals, inputs, strict=True):
+            assert original.mime_type == mime
+            assert _read_object(storage, settings.minio_bucket, original.storage_key) == raw
+        version = db.get(GameVersion, UUID(detail["version_id"]))
+        manifest = json.loads(_read_object(storage, settings.minio_bucket, version.manifest_key))
+        prefix = version.manifest_key.rsplit("/", 1)[0]
+    assert manifest["assets"] == ["assets/image-1.png", "assets/image-3.png"]
+    for number, expected in [(1, (6, 6) if vision else (10, 10)), (3, (20, 12))]:
+        raw = _read_object(storage, settings.minio_bucket, f"{prefix}/assets/image-{number}.png")
+        with Image.open(BytesIO(raw)) as image:
+            assert image.format == "PNG"
+            assert image.size == expected
+
+
+def test_planner_can_select_one_image_when_creator_has_no_numbered_requests(env):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    files = [("file", ("cat.png", _png(), "image/png"))] * 2
+
+    class Model:
+        def generate(self, system, prompt, **kwargs):
+            if "planner agent" in system:
+                return json.dumps(
+                    {
+                        **json.loads(MOCK_SPEC_JSON),
+                        "assets": [{"number": 2, "usage": "player"}],
+                    }
+                )
+            return MOCK_VALID_HTML.replace("assets/player.png", "assets/image-2.png")
+
+    response = client.post("/api/tasks", data={"prompt": CAT_PROMPT}, files=files)
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert _run(env, task_id, Model()) == "succeeded"
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    with factory() as db:
+        version = db.get(GameVersion, UUID(detail["version_id"]))
+        manifest = json.loads(_read_object(storage, settings.minio_bucket, version.manifest_key))
+    assert manifest["assets"] == ["assets/image-2.png"]
+
+
+def test_multi_asset_recolor_is_scoped_to_the_image_named_in_the_idea(env):
+    app, _, factory, storage, settings, _ = env
+    client = _login(app)
+    sprite = _png()
+    upload = ("file", ("piece.png", sprite, "image/png"))
+    source = "图 1 改成 #0055ff"
+
+    class Model:
+        def generate(self, system, prompt, **kwargs):
+            if "planner agent" in system:
+                return json.dumps(
+                    {
+                        **json.loads(MOCK_SPEC_JSON),
+                        "assets": [
+                            {
+                                "number": number,
+                                "usage": "display the piece in play",
+                                "asset_recolors": [{"color": "#0055ff", "source": source}],
+                            }
+                            for number in (1, 2)
+                        ],
+                    }
+                )
+            assert "assets/image-1-0055ff.png" in prompt
+            assert "assets/image-2-0055ff.png" not in prompt
+            return MOCK_VALID_HTML.replace(
+                "assets/player.png", "assets/image-1-0055ff.png"
+            ).replace("</body>", '<img src="assets/image-2.png"></body>')
+
+    response = client.post(
+        "/api/tasks",
+        data={"prompt": f"{source}，图 2 保留原色"},
+        files=[upload, upload],
+    )
+    assert response.status_code == 201
+    task_id = response.json()["task_id"]
+    assert _run(env, task_id, Model()) == "succeeded"
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    with factory() as db:
+        version = db.get(GameVersion, UUID(detail["version_id"]))
+        manifest = json.loads(_read_object(storage, settings.minio_bucket, version.manifest_key))
+    assert manifest["assets"] == [
+        "assets/image-1.png",
+        "assets/image-1-0055ff.png",
+        "assets/image-2.png",
+    ]
+
+
+def test_legacy_task_still_generates_with_unversioned_asset_reference(env):
+    app, _, factory, _, _, _ = env
+    client = _login(app)
+    task_id = _submit(client).json()["task_id"]
+    with factory.begin() as db:
+        link = db.get(GenerationTaskAsset, (UUID(task_id), 1))
+        db.delete(link)
+    assert _run(env, task_id, MockLLMClient(valid=True)) == "succeeded"
+    assert client.get(f"/api/tasks/{task_id}").json()["assets"] == [{"number": 1, "filename": None}]

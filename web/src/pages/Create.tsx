@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiError, apiJson, errorMessage, type CreateTaskResponse } from '../lib/api';
 
+const MAX_FILES = 5;
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB, same limit as POST /api/tasks
 const IMAGE_NAME = /\.(png|jpe?g|webp)$/i;
 
@@ -12,43 +13,63 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+interface SelectedAsset {
+  number: number;
+  file: File;
+}
+
+function AssetThumbnail({ file }: { file: File }) {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return (
+    <div className="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded bg-stone-800">
+      {src && <img src={src} alt="" className="h-full w-full object-contain" />}
+    </div>
+  );
+}
+
 function Create() {
   const navigate = useNavigate();
-  const fileInput = useRef<HTMLInputElement>(null);
   const [prompt, setPrompt] = useState('');
-  const [file, setFile] = useState<File | null>(null);
-  const [fileError, setFileError] = useState<string | null>(null);
+  const [assets, setAssets] = useState<SelectedAsset[]>([]);
+  const [fileErrors, setFileErrors] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const picked = e.target.files?.[0] ?? null;
-    setFileError(null);
+    const picked = Array.from(e.target.files ?? []);
+    if (!picked.length) return;
+    e.target.value = '';
     setError(null);
-    if (!picked) {
-      setFile(null);
-      return;
+
+    const available = Array.from({ length: MAX_FILES }, (_, i) => i + 1)
+      .filter((number) => !assets.some((asset) => asset.number === number));
+    const additions: SelectedAsset[] = [];
+    const errors: string[] = [];
+    for (const file of picked) {
+      if (!IMAGE_NAME.test(file.name)) {
+        errors.push(`${file.name}：请选择 PNG、JPEG 或静态 WebP 图片`);
+      } else if (file.size > MAX_FILE_BYTES) {
+        errors.push(`${file.name}：图片大小 ${formatBytes(file.size)} 超过 5 MB 上限`);
+      } else {
+        const number = available.shift();
+        if (number === undefined) {
+          errors.push(`${file.name}：每次最多选择 5 张图片`);
+        } else {
+          additions.push({ number, file });
+        }
+      }
     }
-    // The server checks the decoded image against the selected suffix.
-    if (!IMAGE_NAME.test(picked.name)) {
-      e.target.value = '';
-      setFile(null);
-      setFileError(`${picked.name}：请选择 PNG、JPEG 或静态 WebP 图片`);
-      return;
-    }
-    if (picked.size > MAX_FILE_BYTES) {
-      e.target.value = '';
-      setFile(null);
-      setFileError(`${picked.name}：图片大小 ${formatBytes(picked.size)} 超过 5 MB 上限`);
-      return;
-    }
-    setFile(picked);
+    setAssets([...assets, ...additions].sort((a, b) => a.number - b.number));
+    setFileErrors(errors);
   };
 
-  const clearFile = () => {
-    if (fileInput.current) fileInput.current.value = '';
-    setFile(null);
-    setFileError(null);
+  const removeAsset = (number: number) => {
+    setAssets((selected) => selected.filter((asset) => asset.number !== number));
     setError(null);
   };
 
@@ -61,14 +82,18 @@ function Create() {
       setError('请先写下你的游戏创意');
       return;
     }
-    if (!file) {
-      setError(fileError ? null : '请选择一张图片作为游戏素材');
+    if (submitting || fileErrors.length) return;
+    if (!assets.length) {
+      setError('请至少选择一张图片作为游戏素材');
       return;
     }
 
     const form = new FormData();
     form.append('prompt', trimmed);
-    form.append('file', file);
+    for (const { file, number } of assets) {
+      form.append('file', file);
+      form.append('asset_numbers', String(number));
+    }
 
     setSubmitting(true);
     try {
@@ -102,7 +127,7 @@ function Create() {
 
         <h1 className="mt-8 text-3xl font-semibold">做一个属于你的小游戏</h1>
         <p className="mt-2 text-sm text-stone-400">
-          描述玩法并上传一张素材图片，随后可查看每一步生成进度。
+          描述玩法，添加 1–5 张游戏素材。
         </p>
 
         <form
@@ -121,45 +146,67 @@ function Create() {
               rows={4}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="用我的猫图做主角，30 秒内接到 3 条鱼就赢"
+              placeholder="图 1 做主角、图 2 做背景、图 3 做道具，集齐 3 个道具获胜"
               className="w-full resize-y rounded-md border border-stone-700 bg-stone-950 px-3 py-2 text-stone-100 placeholder-stone-500 focus:border-lime-400 focus:outline-none"
             />
             <p className="mt-1 text-xs text-stone-500">
-              写清主角、操作方式和胜利条件，生成结果会更贴合预期。
+              用图片编号指定用途，写清操作方式和胜利条件。
             </p>
           </div>
 
           <div>
             <label htmlFor="asset" className="mb-2 block text-sm text-stone-300">
-              素材图片（PNG、JPEG 或静态 WebP，≤ 5 MB，≤ 1600 万像素）{" "}
+              素材图片（PNG、JPEG 或静态 WebP，每张最多 5 MB 和 1600 万像素）{' '}
               <span className="text-red-400">*</span>
             </label>
             <input
               id="asset"
-              ref={fileInput}
               type="file"
+              multiple
+              disabled={submitting}
               accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
               onChange={handleFileChange}
               className="block w-full cursor-pointer rounded-md border border-dashed border-stone-700 bg-stone-950 px-3 py-3 text-sm text-stone-400 file:mr-3 file:rounded file:border-0 file:bg-stone-800 file:px-3 file:py-1.5 file:text-stone-100 hover:file:bg-stone-700"
             />
-            {file && (
-              <div className="mt-2 flex items-center justify-between rounded-md bg-stone-950 px-3 py-2 text-sm">
-                <span className="truncate text-stone-300">
-                  {file.name} <span className="text-stone-500">· {formatBytes(file.size)}</span>
-                </span>
+            {assets.length > 0 && (
+              <ul aria-label="已选素材" className="mt-3 space-y-2">
+                {assets.map(({ number, file }) => (
+                  <li
+                    key={number}
+                    className="flex items-center gap-3 rounded-md bg-stone-950 px-3 py-2 text-sm"
+                  >
+                    <AssetThumbnail file={file} />
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium text-lime-300">图 {number}</p>
+                      <p className="truncate text-stone-300" title={file.name}>{file.name}</p>
+                      <p className="text-xs text-stone-500">{formatBytes(file.size)}</p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`移除图 ${number} ${file.name}`}
+                      disabled={submitting}
+                      onClick={() => removeAsset(number)}
+                      className="shrink-0 rounded px-2 py-1 text-xs text-stone-400 hover:text-stone-200"
+                    >
+                      移除
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {fileErrors.length > 0 && (
+              <div className="mt-3 rounded border border-red-900/60 bg-red-950/30 px-3 py-2">
+                <ul role="alert" className="space-y-1 break-words text-sm text-red-300">
+                  {fileErrors.map((message, index) => <li key={index}>{message}</li>)}
+                </ul>
                 <button
                   type="button"
-                  onClick={clearFile}
-                  className="ml-3 shrink-0 text-xs text-stone-400 hover:text-stone-200"
+                  onClick={() => setFileErrors([])}
+                  className="mt-2 text-xs text-stone-300 underline"
                 >
-                  移除
+                  忽略这些文件
                 </button>
               </div>
-            )}
-            {fileError && (
-              <p role="alert" className="mt-2 text-sm text-red-400">
-                {fileError}
-              </p>
             )}
           </div>
 
@@ -171,7 +218,7 @@ function Create() {
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || fileErrors.length > 0}
             className="w-full rounded-md bg-lime-400 px-4 py-2 font-semibold text-stone-950 hover:bg-lime-300 disabled:opacity-50"
           >
             {submitting ? '提交中…' : '开始生成'}

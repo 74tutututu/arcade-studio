@@ -77,6 +77,11 @@ export interface AgentStep {
   output_summary: string;
 }
 
+export interface TaskAsset {
+  number: number;
+  filename: string | null;
+}
+
 export interface GenerationTask {
   id: string;
   status: TaskStatus;
@@ -89,6 +94,7 @@ export interface GenerationTask {
   /** Manifest of that version (draft or published); null before packer runs. */
   preview_manifest_url: string | null;
   steps: AgentStep[];
+  assets?: TaskAsset[];
 }
 
 export interface CreateTaskResponse {
