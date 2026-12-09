@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session as DbSession
 from sqlalchemy.orm import sessionmaker
 from urllib3.exceptions import HTTPError
 
+from app.asset_processing import TRIM_WHITE_BORDER, PreparedAsset, prepare_png
 from app.config import Settings
 from app.database import create_database_engine
 from app.health import dependencies_ready
@@ -150,7 +151,10 @@ def parse_spec(text: str) -> dict[str, str]:
     missing = [field for field in SPEC_FIELDS if not str(data.get(field, "")).strip()]
     if missing:
         raise ValueError(f"spec is missing fields: {', '.join(missing)}")
-    return {field: str(data[field]).strip() for field in SPEC_FIELDS}
+    spec = {field: str(data[field]).strip() for field in SPEC_FIELDS}
+    if data.get("asset_treatment") == TRIM_WHITE_BORDER:
+        spec["asset_treatment"] = TRIM_WHITE_BORDER
+    return spec
 
 
 # Each system prompt names its agent role; MockLLMClient dispatches on "planner".
@@ -169,7 +173,7 @@ IMPLEMENTER_SYSTEM = (
     "apply this rule: "
     f"You MUST load and display the player image from '{ASSET_PATH}' "
     "in the game canvas, as the main character sprite. "
-    "For other asset roles, load the original PNG and display it during gameplay as directed "
+    "For other asset roles, load the bundled PNG and display it during gameplay as directed "
     "by asset_usage. When the game ends (win or lose) call "
     "window.parent.postMessage({ type: 'GAME_OVER', score: <number>, won: <boolean> }, '*'). "
     "Show the hint on screen. "
@@ -188,7 +192,8 @@ def implementer_prompt(
     ]
     if asset_path:
         parts.append(
-            f"Load the original uploaded PNG from the relative path '{asset_path}'.\n"
+            f"Load the bundled PNG from the relative path '{asset_path}'. "
+            "Use it as supplied in the game bundle.\n"
             f"Planner asset_usage: {spec['asset_usage']}"
         )
     if errors:
@@ -277,18 +282,23 @@ class _Run:
 
         self.begin("planner")
         planner_system = PLANNER_SYSTEM
+        original_png = None
         if self.settings.llm_vision and asset_key:
-            obj = self.storage.get_object(self.settings.minio_bucket, asset_key)
-            try:
-                self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(obj.read()).decode()
-            finally:
-                obj.close()
-                obj.release_conn()
+            original_png = self.read_asset(asset_key)
+            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(original_png).decode("ascii")
             planner_system += (
                 " Describe the visible features of the attached image in asset_usage "
-                "and how the game will use the original PNG."
+                "and how the game will use it. Include asset_treatment as keep_original or "
+                f"{TRIM_WHITE_BORDER}. Choose {TRIM_WHITE_BORDER} only when obvious outer white "
+                "margin is separate from the subject and removing it helps the intended use. "
+                "Choose keep_original for whole-image backgrounds, meaningful framing, "
+                "uncertain edges, or when the creator wants the whole image."
             )
         spec = self.call_llm("planner", planner_system, f"Creator idea:\n{prompt}", parse_spec)
+        treatment = spec.pop("asset_treatment", "keep_original")
+        prepared = prepare_png(original_png, treatment) if original_png is not None else None
+        if prepared is not None and prepared.png is not original_png:
+            self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(prepared.png).decode("ascii")
 
         self.begin("implementer")
         html = self.call_llm(
@@ -326,9 +336,19 @@ class _Run:
             )
 
         self.begin("packer")
-        self.pack(spec, html, asset_key)
+        self.pack(spec, html, asset_key, prepared)
 
-    def pack(self, spec: dict[str, str], html: str, asset_key: str | None) -> None:
+    def read_asset(self, key: str) -> bytes:
+        response = self.storage.get_object(self.settings.minio_bucket, key)
+        try:
+            return response.read()
+        finally:
+            response.close()
+            response.release_conn()
+
+    def pack(
+        self, spec: dict[str, str], html: str, asset_key: str | None, prepared: PreparedAsset | None
+    ) -> None:
         """Upload the bundle, then write the version and game metadata.
 
         Exactly one ``packer`` agent_step is recorded on success and on every failure
@@ -337,17 +357,20 @@ class _Run:
         version_id = uuid4()
         prefix = f"games/{self.task.game_id}/{version_id}"
         try:
-            summary = self._pack_bundle(spec, html, asset_key, version_id, prefix)
+            summary = self._pack_bundle(spec, html, asset_key, prepared, version_id, prefix)
         except TaskFailed as exc:
             self.record("packer", None, prefix, f"FAILED: {exc}")
             raise
-        self.record("packer", None, prefix, summary)
+        self.record(
+            "packer", None, prefix, f"{prepared.summary}\n{summary}" if prepared else summary
+        )
 
     def _pack_bundle(
         self,
         spec: dict[str, str],
         html: str,
         asset_key: str | None,
+        prepared: PreparedAsset | None,
         version_id: UUID,
         prefix: str,
     ) -> str:
@@ -358,12 +381,7 @@ class _Run:
         uploaded: list[str] = []
         try:
             if asset_key:
-                response = self.storage.get_object(self.settings.minio_bucket, asset_key)
-                try:
-                    image = response.read()
-                finally:
-                    response.close()
-                    response.release_conn()
+                image = prepared.png if prepared is not None else self.read_asset(asset_key)
                 self._put(f"{prefix}/{ASSET_PATH}", image, "image/png")
                 uploaded.append(f"{prefix}/{ASSET_PATH}")
                 assets.append(ASSET_PATH)

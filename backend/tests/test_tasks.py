@@ -11,10 +11,12 @@ import json
 import struct
 import zlib
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
@@ -32,12 +34,23 @@ FIVE_MB = 5 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def _png(width: int = 2, height: int = 2) -> bytes:
+def _png(width: int = 2, height: int = 2, white_border: int = 0) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
-    rows = b"".join(b"\x00" + b"\xff\x80\x00" * width for _ in range(height))
+    white = b"\xff\xff\xff"
+    rows = b"".join(
+        b"\x00"
+        + (
+            white * width
+            if y < white_border or y >= height - white_border
+            else white * white_border
+            + b"\xff\x80\x00" * (width - 2 * white_border)
+            + white * white_border
+        )
+        for y in range(height)
+    )
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
@@ -302,6 +315,77 @@ def test_vision_failure_redacts_png_echoes_in_task_details_and_logs(env, caplog)
     encoded_prefix = base64.b64encode(data).decode()[:32]
     assert encoded_prefix not in json.dumps(detail)
     assert encoded_prefix not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("idea", "decision", "border", "expected_size", "summary"),
+    [
+        (CAT_PROMPT, "trim_white_border", 3, (10, 10), "已裁剪外缘留白"),
+        ("用整张图片作为背景", "keep_original", 3, (16, 16), "保留原图"),
+        (CAT_PROMPT, "trim_white_border", 0, (16, 16), "未检测到可裁剪的外缘留白"),
+        (CAT_PROMPT, "trim_white_border", None, (16, 16), "16 位 PNG"),
+    ],
+)
+def test_generation_bundles_asset_after_planning_its_use(
+    env, idea, decision, border, expected_size, summary
+):
+    generated_images = []
+
+    class AssetPlanningModel(MockLLMClient):
+        def generate(self, system, prompt, *, image_url=None):
+            if "planner" in system.lower():
+                assert image_url == "data:image/png;base64," + base64.b64encode(original).decode()
+                spec = json.loads(MOCK_SPEC_JSON)
+                spec["asset_treatment"] = decision
+                return json.dumps(spec)
+            assert "relative path 'assets/player.png'" in prompt
+            prefix, _, encoded = image_url.partition(",")
+            assert prefix == "data:image/png;base64"
+            generated_images.append(base64.b64decode(encoded))
+            if len(generated_images) == 1:
+                return "<html></html>"
+            return super().generate(system, prompt)
+
+    app, _, factory, storage, settings, _ = env
+    settings.llm_vision = True
+    client = _login(app)
+    if border is None:
+        image = Image.new("I;16", (16, 16), 32000)
+        image.putpixel((8, 8), 10)
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        original = buffer.getvalue()
+    else:
+        original = _png(16, 16, white_border=border)
+    task_id = _submit(client, prompt=idea, data=original).json()["task_id"]
+    assert _run(env, task_id, AssetPlanningModel()) == "succeeded"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert summary in detail["steps"][-1]["output_summary"]
+    manifest_url = detail["preview_manifest_url"]
+    image_key = manifest_url.split(f"/{settings.minio_bucket}/", 1)[1].replace(
+        "manifest.json", "assets/player.png"
+    )
+    with factory() as db:
+        original_key = db.get(GenerationTask, UUID(task_id)).input_asset_key
+
+    def read_png(key):
+        response = storage.get_object(settings.minio_bucket, key)
+        try:
+            return response.read()
+        finally:
+            response.close()
+            response.release_conn()
+
+    bundled_png = read_png(image_key)
+    assert read_png(original_key) == original
+    assert generated_images == [bundled_png, bundled_png]
+    with Image.open(BytesIO(bundled_png)) as bundled:
+        assert bundled.size == expected_size
+        if expected_size == (10, 10):
+            assert bundled.getextrema() == ((255, 255), (128, 128), (0, 0))
+        else:
+            assert bundled_png == original
 
 
 def test_task_succeeds_with_draft_version_and_bundle_in_storage(env):
