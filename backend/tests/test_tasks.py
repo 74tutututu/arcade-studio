@@ -388,6 +388,113 @@ def test_generation_bundles_asset_after_planning_its_use(
             assert bundled_png == original
 
 
+@pytest.mark.parametrize(
+    ("idea", "source", "model_colors", "extra_colors", "monochrome"),
+    [
+        (
+            "同一张猫图做三消棋子，把猫图做成蓝色和紫色，另有原色棋子",
+            "把猫图做成蓝色和紫色",
+            ["#0055FF", "#A020F0"],
+            ["0055ff", "a020f0"],
+            False,
+        ),
+        (
+            "用猫图做棋子。猫图本身改成橙色 #FF7800、蓝色 #0055FF、紫色 #A020F0 三种颜色版本。",
+            "猫图本身改成橙色 #FF7800、蓝色 #0055FF、紫色 #A020F0 三种颜色版本。",
+            ["#FF7800", "#0055FF", "#A020F0"],
+            ["ff7800", "0055ff", "a020f0"],
+            False,
+        ),
+        ("将上传的图标改为蓝色 #0055FF", "图标改为蓝色 #0055FF", ["#0055FF"], ["0055ff"], True),
+        ("将上传的图标改为蓝色#0055FF", "图标改为蓝色", ["#FF0000"], [], False),
+        ("猫保留原色，底牌改成蓝色", "底牌改成蓝色", ["#0055FF"], [], False),
+        ("不要把猫图改成蓝色", "猫图改成蓝色", ["#0055FF"], [], False),
+    ],
+)
+def test_explicit_asset_colors_are_bundled_and_original_is_preserved(
+    env, idea, source, model_colors, extra_colors, monochrome
+):
+    paths = [f"assets/player-{hex_color}.png" for hex_color in extra_colors]
+    implementation_prompts = []
+
+    class RecolorPlanningModel(MockLLMClient):
+        def generate(self, system, prompt, *, image_url=None):
+            if "planner" in system.lower():
+                spec = json.loads(MOCK_SPEC_JSON)
+                spec["asset_recolors"] = [
+                    *[{"color": color, "source": source} for color in model_colors],
+                    {"color": "#00FF00", "source": "猫图改成绿色"},
+                ]
+                return json.dumps(spec)
+            implementation_prompts.append(prompt)
+            assert "assets/player-00ff00.png" not in prompt
+            if not paths:
+                assert "main character sprite" in system
+                assert "pre-recolored PNGs" not in prompt
+                return MOCK_VALID_HTML
+            assert "draw the matching bundled recolored PNG" in system
+            assert all(path in prompt for path in paths)
+            if len(implementation_prompts) == 1:
+                return MOCK_VALID_HTML
+            return MOCK_VALID_HTML.replace(
+                "</html>",
+                "".join(f'<img src="{path}">' for path in paths) + "</html>",
+            )
+
+    app, _, factory, storage, settings, _ = env
+    settings.llm_vision = True
+    client = _login(app)
+    body_pixel = (255, 255, 255, 255) if monochrome else (255, 128, 0, 255)
+    image = Image.new("RGBA", (4, 4), body_pixel)
+    image.putpixel((0, 0), (10, 8, 6, 0))
+    if not monochrome:
+        image.putpixel((1, 0), (60, 30, 0, 255))
+    output = BytesIO()
+    image.save(output, format="PNG")
+    original = output.getvalue()
+    task_id = _submit(client, prompt=idea, data=original).json()["task_id"]
+    assert _run(env, task_id, RecolorPlanningModel()) == "succeeded"
+
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    if paths:
+        assert f"已生成 {len(paths)} 个改色版本" in detail["steps"][-1]["output_summary"]
+        assert len(implementation_prompts) == 2
+        assert "never references the declared asset" in implementation_prompts[1]
+    manifest_key = detail["preview_manifest_url"].split(f"/{settings.minio_bucket}/", 1)[1]
+    prefix = manifest_key.rsplit("/", 1)[0]
+    with factory() as db:
+        upload_key = db.get(GenerationTask, UUID(task_id)).input_asset_key
+
+    def read_object(key):
+        response = storage.get_object(settings.minio_bucket, key)
+        try:
+            return response.read()
+        finally:
+            response.close()
+            response.release_conn()
+
+    manifest = json.loads(read_object(manifest_key))
+    assert manifest["assets"] == ["assets/player.png", *paths]
+    assert read_object(upload_key) == read_object(f"{prefix}/assets/player.png") == original
+    for path in manifest["assets"][1:]:
+        with Image.open(BytesIO(read_object(f"{prefix}/{path}"))) as variant:
+            assert variant.size == image.size
+            assert variant.getchannel("A").tobytes() == image.getchannel("A").tobytes()
+            bright = variant.getpixel((2, 2))
+            dark = variant.getpixel((1, 0))
+            if monochrome:
+                assert bright == (0, 85, 255, 255)
+                continue
+            assert sum(bright[:3]) > sum(dark[:3])
+            expected_channel_order = {
+                "0055ff": (0, 1, 2),
+                "a020f0": (1, 0, 2),
+                "ff7800": (2, 1, 0),
+            }
+            low, mid, high = expected_channel_order[path.removesuffix(".png").rsplit("-", 1)[1]]
+            assert bright[low] < bright[mid] < bright[high]
+
+
 def test_task_succeeds_with_draft_version_and_bundle_in_storage(env):
     app, _, factory, storage, settings, _ = env
     client = _login(app)
