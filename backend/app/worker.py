@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session as DbSession
 from sqlalchemy.orm import sessionmaker
 from urllib3.exceptions import HTTPError
 
-from app.asset_processing import TRIM_WHITE_BORDER, PreparedAsset, prepare_png
+from app.asset_processing import TRIM_WHITE_BORDER, PreparedAsset, RecoloredAsset, prepare_png
 from app.config import Settings
 from app.database import create_database_engine
 from app.health import dependencies_ready
@@ -137,6 +137,21 @@ def validate_bundle(
 # ---------------------------------------------------------------------------
 
 _FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
+_ASSET_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+_ASSET_COLOR_IN_TEXT = re.compile(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])")
+_IDEA_CLAUSE = re.compile(r"[。！？；;!?\n]+")
+_KEEP_COLOR = re.compile(
+    r"不要|不得|别把|不改|无需改|保留.{0,12}原色|保持.{0,12}原色|"
+    r"\b(?:don't|do not|never)\b|\b(?:keep|preserve)\b.{0,28}\boriginal colou?r",
+    re.IGNORECASE,
+)
+_RECOLOR_INTENT = re.compile(
+    r"改成|改为|改色|做成|换成|换色|染成|染色|着色|重绘|变成|颜色版本|色版本|色变体|"
+    r"\b(?:recolou?r|tint|dye|colour variants?|color variants?|change.{0,36}colou?r)\b",
+    re.IGNORECASE,
+)
+_GAME_DECORATION = re.compile(r"底牌|底色|卡底|背景色|\b(?:tile backs?|background colou?r)\b", re.I)
+MAX_ASSET_COLORS = 6
 
 
 def strip_fences(text: str) -> str:
@@ -144,7 +159,21 @@ def strip_fences(text: str) -> str:
     return match.group(1) if match else text.strip()
 
 
-def parse_spec(text: str) -> dict[str, str]:
+def _explicit_color_source(source: str, idea: str, color: str) -> bool:
+    # Check context as well as the excerpt so a model cannot drop a preceding negation.
+    source_text = source.strip().rstrip("。！？；;!?")
+    if not _RECOLOR_INTENT.search(source_text) or _GAME_DECORATION.search(source_text):
+        return False
+    for clause in _IDEA_CLAUSE.split(idea):
+        if source_text.casefold() not in clause.casefold() or _KEEP_COLOR.search(clause):
+            continue
+        explicit_hexes = {value.lower() for value in _ASSET_COLOR_IN_TEXT.findall(clause)}
+        if not explicit_hexes or color.lower() in explicit_hexes:
+            return True
+    return False
+
+
+def parse_spec(text: str, idea: str) -> tuple[dict[str, str], list[str]]:
     data = json.loads(strip_fences(text))
     if not isinstance(data, dict):
         raise ValueError("spec must be a JSON object")
@@ -154,7 +183,25 @@ def parse_spec(text: str) -> dict[str, str]:
     spec = {field: str(data[field]).strip() for field in SPEC_FIELDS}
     if data.get("asset_treatment") == TRIM_WHITE_BORDER:
         spec["asset_treatment"] = TRIM_WHITE_BORDER
-    return spec
+    raw_recolors = data.get("asset_recolors")
+    colors: list[str] = []
+    if isinstance(raw_recolors, list):
+        for recolor in raw_recolors:
+            if not isinstance(recolor, dict):
+                continue
+            color, source = recolor.get("color"), recolor.get("source")
+            if (
+                isinstance(color, str)
+                and _ASSET_COLOR.fullmatch(color)
+                and isinstance(source, str)
+                and source.strip()
+                and _explicit_color_source(source.strip(), idea, color)
+                and color.lower() not in colors
+            ):
+                colors.append(color.lower())
+                if len(colors) == MAX_ASSET_COLORS:
+                    break
+    return spec, colors
 
 
 # Each system prompt names its agent role; MockLLMClient dispatches on "planner".
@@ -166,15 +213,22 @@ PLANNER_SYSTEM = (
     "(time limits, counts)."
 )
 
+ASSET_RECOLOR_INSTRUCTIONS = (
+    " If the creator explicitly asks to recolor the uploaded image itself, include "
+    "asset_recolors: an array of objects with color (a #RRGGBB hex value) and source "
+    "(copy a complete affirmative recoloring phrase from the creator's idea, including the "
+    "action and colors, in its original language). Include only explicitly requested colors "
+    "and preserve any exact hex value. For example, use color #0055FF and source "
+    "'猫图改成蓝色和紫色' for the blue variant if that exact phrase appears in the idea. "
+    "Keep asset_recolors empty for original colors, "
+    "decorations, tile backgrounds, or when the idea does not request a recolored image."
+)
+
 IMPLEMENTER_SYSTEM = (
     "You are the implementer agent of a browser mini-game generator. Write one complete, "
     "self-contained index.html (inline CSS and JS, no external network requests). "
-    "When the creator's idea or gameplay spec assigns the uploaded image to the player character, "
-    "apply this rule: "
-    f"You MUST load and display the player image from '{ASSET_PATH}' "
-    "in the game canvas, as the main character sprite. "
-    "For other asset roles, load the bundled PNG and display it during gameplay as directed "
-    "by asset_usage. When the game ends (win or lose) call "
+    "Load the bundled PNGs and display them during gameplay as directed by the supplied "
+    "paths and asset_usage. When the game ends (win or lose) call "
     "window.parent.postMessage({ type: 'GAME_OVER', score: <number>, won: <boolean> }, '*'). "
     "Show the hint on screen. "
     "Keep the code concise; implement the core gameplay first and skip non-essential "
@@ -182,9 +236,23 @@ IMPLEMENTER_SYSTEM = (
     "Reply with the HTML document only."
 )
 
+ORIGINAL_PLAYER_INSTRUCTION = (
+    " When the creator's idea or gameplay spec assigns the uploaded image to the player character: "
+    f"You MUST load and display the player image from '{ASSET_PATH}' "
+    "in the game canvas, as the main character sprite."
+)
+RECOLORED_PLAYER_INSTRUCTION = (
+    " If the creator requested a recolored player character, draw the matching bundled "
+    "recolored PNG as the main character sprite in the game canvas."
+)
+
 
 def implementer_prompt(
-    spec: dict[str, str], idea: str, asset_path: str | None, errors: list[str] | None
+    spec: dict[str, str],
+    idea: str,
+    asset_path: str | None,
+    variants: tuple[RecoloredAsset, ...],
+    errors: list[str] | None,
 ) -> str:
     parts = [
         "Gameplay spec:\n" + json.dumps(spec, ensure_ascii=False, indent=2),
@@ -192,9 +260,17 @@ def implementer_prompt(
     ]
     if asset_path:
         parts.append(
-            f"Load the bundled PNG from the relative path '{asset_path}'. "
-            "Use it as supplied in the game bundle.\n"
+            f"The base PNG is available at the relative path '{asset_path}'.\n"
             f"Planner asset_usage: {spec['asset_usage']}"
+        )
+    if variants:
+        paths = "\n".join(f"- {variant.color}: '{variant.path}'" for variant in variants)
+        parts.append(
+            "The game bundle contains these pre-recolored PNGs. Load each by its exact path "
+            "and display it for the matching gameplay color. Use the colors already in the "
+            "PNG files. Use the base image for any original-color version. "
+            "Use the literal relative paths below so that each reference can be validated.\n"
+            + paths
         )
     if errors:
         parts.append(
@@ -281,7 +357,9 @@ class _Run:
         asset_paths = [asset_path] if asset_path else []
 
         self.begin("planner")
-        planner_system = PLANNER_SYSTEM
+        planner_system = (
+            PLANNER_SYSTEM + ASSET_RECOLOR_INSTRUCTIONS if asset_key else PLANNER_SYSTEM
+        )
         original_png = None
         if self.settings.llm_vision and asset_key:
             original_png = self.read_asset(asset_key)
@@ -294,17 +372,33 @@ class _Run:
                 "Choose keep_original for whole-image backgrounds, meaningful framing, "
                 "uncertain edges, or when the creator wants the whole image."
             )
-        spec = self.call_llm("planner", planner_system, f"Creator idea:\n{prompt}", parse_spec)
+        spec, colors = self.call_llm(
+            "planner",
+            planner_system,
+            f"Creator idea:\n{prompt}",
+            lambda raw: parse_spec(raw, prompt),
+        )
         treatment = spec.pop("asset_treatment", "keep_original")
-        prepared = prepare_png(original_png, treatment) if original_png is not None else None
-        if prepared is not None and prepared.png is not original_png:
+        if colors and asset_key and original_png is None:
+            original_png = self.read_asset(asset_key)
+            treatment = "keep_original"
+        prepared = (
+            prepare_png(original_png, treatment, colors) if original_png is not None else None
+        )
+        variants = prepared.variants if prepared else ()
+        if variants:
+            asset_paths = [variant.path for variant in variants]
+        implementer_system = IMPLEMENTER_SYSTEM + (
+            RECOLORED_PLAYER_INSTRUCTION if variants else ORIGINAL_PLAYER_INSTRUCTION
+        )
+        if self.image_url is not None and prepared is not None and prepared.png is not original_png:
             self.image_url = PNG_DATA_URL_PREFIX + base64.b64encode(prepared.png).decode("ascii")
 
         self.begin("implementer")
         html = self.call_llm(
             "implementer",
-            IMPLEMENTER_SYSTEM,
-            implementer_prompt(spec, prompt, asset_path, None),
+            implementer_system,
+            implementer_prompt(spec, prompt, asset_path, variants, None),
             strip_fences,
         )
 
@@ -330,8 +424,8 @@ class _Run:
             self.begin("repair")
             html = self.call_llm(
                 "repair",
-                IMPLEMENTER_SYSTEM,
-                implementer_prompt(spec, prompt, asset_path, errors),
+                implementer_system,
+                implementer_prompt(spec, prompt, asset_path, variants, errors),
                 strip_fences,
             )
 
@@ -385,6 +479,11 @@ class _Run:
                 self._put(f"{prefix}/{ASSET_PATH}", image, "image/png")
                 uploaded.append(f"{prefix}/{ASSET_PATH}")
                 assets.append(ASSET_PATH)
+            if prepared:
+                for variant in prepared.variants:
+                    self._put(f"{prefix}/{variant.path}", variant.png, "image/png")
+                    uploaded.append(f"{prefix}/{variant.path}")
+                    assets.append(variant.path)
             self._put(f"{prefix}/index.html", html.encode(), "text/html; charset=utf-8")
             uploaded.append(f"{prefix}/index.html")
             manifest = {
