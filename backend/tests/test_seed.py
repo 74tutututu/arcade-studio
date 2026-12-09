@@ -85,7 +85,7 @@ def test_game_c_is_the_bundle_produced_by_the_create_task(seed_env):
 
     run(settings)
 
-    version = _published_versions(engine)["猫接鱼"]
+    version = _published_versions(engine)["星海猫猫接鱼"]
     prefix = version.manifest_key.rsplit("/", 1)[0]
     for name in ("manifest.json", "index.html", "assets/player.png"):
         storage.stat_object(settings.minio_bucket, f"{prefix}/{name}")
@@ -96,9 +96,9 @@ def test_game_c_is_the_bundle_produced_by_the_create_task(seed_env):
     finally:
         entry.close()
         entry.release_conn()
-    # The bundle really is the generated game: cat sprite, 3-fish goal, contract.
+    # The bundle is the real DeepSeek-generated game: cat sprite, 4-fish goal, contract.
     assert "assets/player.png" in html
-    assert "var TARGET = 3;" in html
+    assert "var TARGET = 4;" in html
     assert "window.parent.postMessage" in html
 
 
@@ -124,8 +124,8 @@ def test_existing_published_game_with_the_same_title_is_not_duplicated(seed_env)
             db.flush()
         existing = Game(
             owner_id=owner.id,
-            title="猫接鱼",
-            description="方向键控制猫，接到 3 条鱼获胜",
+            title="星海猫猫接鱼",
+            description="用鼠标或方向键移动猫猫，在 20 秒内接到 4 条鱼就赢，漏接的鱼不算数。",
             tags=["AI 生成"],
             cover_key=f"games/{uuid4()}/assets/player.png",
         )
@@ -145,14 +145,14 @@ def test_existing_published_game_with_the_same_title_is_not_duplicated(seed_env)
     run(settings)
     run(settings)  # second run must also be idempotent
 
-    cats = [game for game in _games(engine) if game.title == "猫接鱼"]
+    cats = [game for game in _games(engine) if game.title == "星海猫猫接鱼"]
     assert len(cats) == 1, "seed must not create a duplicate cat card"
     assert cats[0].id == existing_id
     # The other two seed games are still created and published.
     versions = _published_versions(engine)
     assert len(versions) == 3
-    assert "猫接鱼" in versions
-    assert versions["猫接鱼"].game_id == existing_id
+    assert "星海猫猫接鱼" in versions
+    assert versions["星海猫猫接鱼"].game_id == existing_id
 
 
 def test_draft_only_game_does_not_block_seed_but_logs_warning(seed_env, caplog):
@@ -168,7 +168,7 @@ def test_draft_only_game_does_not_block_seed_but_logs_warning(seed_env, caplog):
             db.flush()
         orphan = Game(
             owner_id=owner.id,
-            title="猫接鱼",
+            title="星海猫猫接鱼",
             description="draft only",
             tags=[],
             cover_key=None,
