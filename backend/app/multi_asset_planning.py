@@ -10,7 +10,10 @@ from app.asset_selection import mentioned_assets
 MULTI_ASSET_INSTRUCTIONS = (
     " The numbered images below correspond to the creator's 图 N / Image N references. "
     "Return an additional assets array listing only images that will be visibly used in play. "
-    "Include every image the creator assigns to gameplay and select at least one image. "
+    "Use the creator's full wording to distinguish assigned images from gameplay numbers, "
+    "such as the seventh card or the number of slots. Include each available image assigned "
+    "to gameplay. If a requested number was not uploaded, adapt the plan with the available "
+    "images and explain the substitution in asset_usage. Select at least one available image. "
     "For each asset return: number (integer), usage (what it looks like when visible and exactly "
     "where/how to display it in play), treatment (keep_original or trim_white_border), "
     "and asset_recolors (the same array specified for recoloring, scoped to this image). "
@@ -54,7 +57,6 @@ def parse_image_choices(
 ) -> list[tuple[int, str, str, object]]:
     if not isinstance(data, list) or not data:
         raise ValueError("assets must select at least one uploaded image for visible gameplay")
-    required = mentioned_assets(idea) & numbers
     choices: dict[int, tuple[int, str, str, object]] = {}
     for row in data:
         if not isinstance(row, dict):
@@ -73,9 +75,6 @@ def parse_image_choices(
         ):
             treatment = TRIM_WHITE_BORDER
         choices[number] = (number, usage.strip(), treatment, row.get("asset_recolors"))
-    if missing := required - choices.keys():
-        labels = ", ".join(f"Image {number}" for number in sorted(missing))
-        raise ValueError(f"assets is missing images named in the creator's idea: {labels}")
     return [choices[number] for number in sorted(choices)]
 
 

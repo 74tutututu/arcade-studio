@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
 from app.asset_processing import validate_upload
-from app.asset_selection import MAX_TASK_ASSETS, mentioned_assets
+from app.asset_selection import MAX_TASK_ASSETS
 from app.config import Settings
 from app.deps import get_session, get_settings, get_storage
 from app.models import (
@@ -108,10 +108,6 @@ def create_task(
         raise HTTPException(
             status_code=400, detail="素材编号必须按 1–5 的顺序提交，每个编号只能使用一次"
         )
-    missing = mentioned_assets(prompt) - set(numbers)
-    if missing:
-        labels = "、".join(f"图 {number}" for number in sorted(missing))
-        raise HTTPException(status_code=400, detail=f"创意引用了未上传的素材：{labels}")
 
     uploads: list[tuple[int, str, Asset, bytes]] = []
     for number, upload in zip(numbers, file, strict=True):

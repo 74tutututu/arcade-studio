@@ -1053,15 +1053,6 @@ def test_numbered_images_keep_order_prepare_each_png_and_repair_missing_referenc
         ("sky.jpg", jpeg.getvalue(), "image/jpeg"),
         ("prop.webp", webp.getvalue(), "image/webp"),
     ]
-    missing = client.post(
-        "/api/tasks",
-        data={"prompt": "图 2 做背景", "asset_numbers": ["1", "3", "5"]},
-        files=[("file", item) for item in inputs],
-    )
-    assert missing.status_code == 400
-    assert "图 2" in missing.json()["detail"]
-    assert _count_tasks(factory) == 0
-
     response = client.post(
         "/api/tasks",
         data={
@@ -1132,7 +1123,11 @@ def test_numbered_images_keep_order_prepare_each_png_and_repair_missing_referenc
             assert image.size == expected
 
 
-def test_planner_can_select_one_image_when_creator_has_no_numbered_requests(env):
+@pytest.mark.parametrize(
+    "idea",
+    [CAT_PROMPT, "第 7 张牌凑成三张就消除", "翻开第 1 张牌时加分", "用图 7 做背景，缺图可替代"],
+)
+def test_creator_text_reaches_planner_with_only_the_uploaded_slots(env, idea):
     app, _, factory, storage, settings, _ = env
     client = _login(app)
     files = [("file", ("cat.png", _png(), "image/png"))] * 2
@@ -1140,6 +1135,8 @@ def test_planner_can_select_one_image_when_creator_has_no_numbered_requests(env)
     class Model:
         def generate(self, system, prompt, **kwargs):
             if "planner agent" in system:
+                assert "Available images in upload order: Image 1, Image 2" in prompt
+                assert idea in prompt
                 return json.dumps(
                     {
                         **json.loads(MOCK_SPEC_JSON),
@@ -1148,7 +1145,7 @@ def test_planner_can_select_one_image_when_creator_has_no_numbered_requests(env)
                 )
             return MOCK_VALID_HTML.replace("assets/player.png", "assets/image-2.png")
 
-    response = client.post("/api/tasks", data={"prompt": CAT_PROMPT}, files=files)
+    response = client.post("/api/tasks", data={"prompt": idea}, files=files)
     assert response.status_code == 201
     task_id = response.json()["task_id"]
     assert _run(env, task_id, Model()) == "succeeded"

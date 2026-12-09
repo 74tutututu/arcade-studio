@@ -1,4 +1,4 @@
-"""Numbered asset references shared by the Create API and generation worker."""
+"""Upload slot limit and explicit image references for per-image treatments."""
 
 import re
 import unicodedata
