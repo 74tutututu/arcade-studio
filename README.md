@@ -7,7 +7,7 @@
 - 系统设计（架构、数据模型、接口、状态机、产物协议、安全、失败恢复、OAuth 设计、已知问题）：[docs/system-design.md](docs/system-design.md)
 - 产品规格与范围：[docs/spec.md](docs/spec.md)
 - 故事验收口径：[docs/story-acceptance.md](docs/story-acceptance.md)，代码验收规范：[CODING_STANDARDS.md](CODING_STANDARDS.md)，术语：[GLOSSARY.md](GLOSSARY.md)
-- 实际运行证据：[docs/verification/](docs/verification/)（最新一份 [ticket-07.md](docs/verification/ticket-07.md)）
+- 实际运行证据：[docs/verification/](docs/verification/)（最新一份 [ticket-15.md](docs/verification/ticket-15.md)，完整流程见 [ticket-07.md](docs/verification/ticket-07.md)）
 - 关键决策：[ADR-0001 沙箱 iframe](docs/adr/0001-sandboxed-iframe-game-runtime.md)、[ADR-0002 自研状态机](docs/adr/0002-hand-rolled-state-machine.md)
 
 ## 本地启动
@@ -157,9 +157,10 @@ cd web && npm run build   # 等价于 typecheck + vite build，nginx 镜像就�
 - [x] 测试与验证记录：后端 pytest、前端 Vitest、mypy、ruff、alembic 的实际命令与结果，以及浏览器操作与截图，均在 `docs/verification/`。
 - [x] 完成度说明：已完成 / 未完成 / 局部 Mock / 再给一周的迭代安排写在 [docs/system-design.md 第 11、12 节](docs/system-design.md#11-已知问题与局部-mock-边界)。
 - [x] AI 协作记录：见下节。
-- [ ] GitHub 仓库链接（至少 3 次有意义的提交）——**待补充**：本轮改动按要求未提交 Git，需要由你建仓并推送。
-- [ ] 5 分钟以内的演示视频链接——**待录制**：分镜脚本见 [ticket-07.md 第 5 节](docs/verification/ticket-07.md)，覆盖登录/Create/生成进度/预览/发布/Home/Play/数据库/服务日志。
+- [x] GitHub 仓库链接：<https://github.com/74tutututu/arcade-studio>，按层分批提交，提交记录见仓库提交页。
+- [x] 5 分钟以内的演示视频：[arcade-studio-demo-2026-12-10.mp4](https://github.com/74tutututu/arcade-studio/releases/download/demo-video-2026-12-10/arcade-studio-demo-2026-12-10.mp4)（3 分 39 秒），覆盖登录/Create/生成进度/预览/发布/Home/Play/数据库/服务日志；分镜脚本见 [ticket-07.md 第 5 节](docs/verification/ticket-07.md)。
 - [x] 已通过 Create 使用 DeepSeek 官方 `deepseek-flash` 完成一次真实生成。见[任务和产物验证记录](docs/verification/deepseek-live.md)。首页预置的「猫接鱼」仍来自 ticket 07 的 Mock 演示。
+- [x] 已通过 Create 使用 `MiniMax-M4`（`LLM_VISION=true`）完成一次真实生成并在浏览器试玩，见 [ticket-08.md](docs/verification/ticket-08.md)。
 
 ## AI 协作记录
 

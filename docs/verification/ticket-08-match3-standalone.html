@@ -1,0 +1,269 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>323 三消乐</title><style>html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block}</style><iframe title="323 三消乐" sandbox="allow-scripts" srcdoc="&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;zh-CN&quot;&gt;
+&lt;head&gt;&lt;meta http-equiv=&quot;Content-Security-Policy&quot; content=&quot;default-src &#39;none&#39;; script-src &#39;unsafe-inline&#39;; style-src &#39;unsafe-inline&#39;; img-src data:; connect-src &#39;none&#39;; form-action &#39;none&#39;; base-uri &#39;none&#39;&quot;&gt; 
+&lt;meta charset=&quot;UTF-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width,initial-scale=1&quot;&gt;
+&lt;title&gt;数字 323 消消乐&lt;/title&gt;
+&lt;style&gt;
+*{box-sizing:border-box}
+body{margin:0;background:#10142a;color:#fff;font-family:system-ui,-apple-system,&quot;Segoe UI&quot;,&quot;Microsoft YaHei&quot;,sans-serif}
+main{width:min(94vw,540px);margin:0 auto;padding:14px 0 24px;text-align:center}
+h1{margin:4px 0 8px;font-size:26px}
+.hint{margin:0 0 10px;padding:9px 12px;border-radius:10px;background:#222a4d;font-size:14px;line-height:1.55}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}
+.score{font-size:22px;font-weight:700}
+#restart{border:0;border-radius:9px;padding:9px 18px;background:#ffd21f;color:#111;font-size:16px;font-weight:700;cursor:pointer}
+#status{min-height:24px;margin:6px 0;color:#ffe98a;font-weight:700}
+.board-wrap{position:relative}
+#board{display:grid;grid-template-columns:repeat(6,1fr);gap:5px;padding:5px;border-radius:12px;background:#070a18}
+.tile{position:relative;width:100%;aspect-ratio:1;padding:0;border:2px solid rgba(255,255,255,.18);border-radius:6px;cursor:pointer;touch-action:manipulation;font-size:clamp(20px,7vw,38px);font-weight:800;line-height:1}
+.tile:disabled{cursor:default;background:#151a33}
+.tile img{display:block;width:100%;height:100%;object-fit:contain;border-radius:4px;pointer-events:none;user-select:none}
+.tA{background:#00007f}
+.tB{background:#e5484d;color:#fff}
+.tC{background:#18a36b;color:#fff}
+.tD{background:#8b5cf6;color:#fff}
+.tE{background:#f08a24;color:#fff}
+.tile span{display:block;pointer-events:none}
+.tile.selected{z-index:2;box-shadow:0 0 0 4px #fff,0 0 14px 5px #ffd21f;transform:scale(.94)}
+.tile.guide{z-index:1;animation:guide .8s ease-in-out infinite alternate}
+.tile.invalid{animation:shake .3s}
+.tile.matched{animation:pop .22s forwards}
+.tile.drop{animation:drop .22s ease-out}
+@keyframes guide{from{box-shadow:0 0 0 3px #ffd21f}to{box-shadow:0 0 0 7px #fff,0 0 18px #ffd21f}}
+@keyframes shake{25%{transform:translateX(-5px)}75%{transform:translateX(5px)}}
+@keyframes pop{to{transform:scale(.15);opacity:0}}
+@keyframes drop{from{transform:translateY(-35%);opacity:.35}to{transform:none;opacity:1}}
+#overlay{position:absolute;inset:5px;display:none;align-items:center;justify-content:center;border-radius:8px;background:rgba(7,10,24,.82);font-size:34px;font-weight:800;color:#ffd21f;text-shadow:0 3px 10px #000}
+#overlay.show{display:flex}
+&lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+&lt;main&gt;
+  &lt;h1&gt;数字 323 消消乐&lt;/h1&gt;
+  &lt;p class=&quot;hint&quot;&gt;点击两个相邻方块交换，组成横向或竖向 3 个及以上相同图案即可消除；每消除 1 个得 10 分，达到 90 分获胜，提示：方块 A 是数字 323。&lt;/p&gt;
+  &lt;div class=&quot;bar&quot;&gt;
+    &lt;div class=&quot;score&quot;&gt;得分：&lt;span id=&quot;score&quot;&gt;0&lt;/span&gt;&lt;/div&gt;
+    &lt;button id=&quot;restart&quot; type=&quot;button&quot;&gt;重新开始&lt;/button&gt;
+  &lt;/div&gt;
+  &lt;div id=&quot;status&quot; aria-live=&quot;polite&quot;&gt;&lt;/div&gt;
+  &lt;div class=&quot;board-wrap&quot;&gt;
+    &lt;div id=&quot;board&quot; aria-label=&quot;6&#215;6 消除棋盘&quot;&gt;&lt;/div&gt;
+    &lt;div id=&quot;overlay&quot;&gt;胜利！&lt;/div&gt;
+  &lt;/div&gt;
+&lt;/main&gt;
+&lt;script&gt;
+(() =&gt; {
+  const N=6, GOAL=90, TYPES=[&#39;A&#39;,&#39;B&#39;,&#39;C&#39;,&#39;D&#39;,&#39;E&#39;];
+  const GLYPH={B:&#39;★&#39;,C:&#39;◆&#39;,D:&#39;●&#39;,E:&#39;▲&#39;};
+  const boardEl=document.getElementById(&#39;board&#39;);
+  const scoreEl=document.getElementById(&#39;score&#39;);
+  const statusEl=document.getElementById(&#39;status&#39;);
+  const overlay=document.getElementById(&#39;overlay&#39;);
+  const buttons=[];
+  let board,score,selected,busy,over,tutorial,runId=0;
+  let matched=new Set(),invalid=new Set(),dropping=new Set();
+
+  for(let r=0;r&lt;N;r++)for(let c=0;c&lt;N;c++){
+    const b=document.createElement(&#39;button&#39;);
+    b.type=&#39;button&#39;;b.className=&#39;tile&#39;;b.dataset.row=r+1;b.dataset.col=c+1;
+    b.addEventListener(&#39;click&#39;,()=&gt;onTile(r*N+c));
+    boardEl.appendChild(b);buttons.push(b);
+  }
+
+  const initial=()=&gt;[
+    [&#39;A&#39;,&#39;B&#39;,&#39;A&#39;,&#39;C&#39;,&#39;D&#39;,&#39;E&#39;],
+    [&#39;C&#39;,&#39;A&#39;,&#39;E&#39;,&#39;B&#39;,&#39;C&#39;,&#39;D&#39;],
+    [&#39;D&#39;,&#39;E&#39;,&#39;B&#39;,&#39;C&#39;,&#39;A&#39;,&#39;B&#39;],
+    [&#39;E&#39;,&#39;C&#39;,&#39;D&#39;,&#39;A&#39;,&#39;B&#39;,&#39;C&#39;],
+    [&#39;A&#39;,&#39;D&#39;,&#39;E&#39;,&#39;B&#39;,&#39;C&#39;,&#39;A&#39;],
+    [&#39;B&#39;,&#39;E&#39;,&#39;C&#39;,&#39;D&#39;,&#39;A&#39;,&#39;E&#39;]
+  ];
+  const sleep=ms=&gt;new Promise(resolve=&gt;setTimeout(resolve,ms));
+  const adjacent=(a,b)=&gt;Math.abs(Math.floor(a/N)-Math.floor(b/N))+Math.abs(a%N-b%N)===1;
+
+  function findMatches(b){
+    const found=new Set();
+    for(let r=0;r&lt;N;r++){
+      let c=0;
+      while(c&lt;N){
+        let e=c;
+        while(e+1&lt;N&amp;&amp;b[r][e+1]===b[r][c])e++;
+        if(b[r][c]&amp;&amp;e-c+1&gt;=3)for(let k=c;k&lt;=e;k++)found.add(r*N+k);
+        c=e+1;
+      }
+    }
+    for(let c=0;c&lt;N;c++){
+      let r=0;
+      while(r&lt;N){
+        let e=r;
+        while(e+1&lt;N&amp;&amp;b[e+1][c]===b[r][c])e++;
+        if(b[r][c]&amp;&amp;e-r+1&gt;=3)for(let k=r;k&lt;=e;k++)found.add(k*N+c);
+        r=e+1;
+      }
+    }
+    return found;
+  }
+
+  function swap(a,b){
+    const x=board[Math.floor(a/N)][a%N],y=board[Math.floor(b/N)][b%N];
+    board[Math.floor(a/N)][a%N]=y;board[Math.floor(b/N)][b%N]=x;
+  }
+
+  function hasMove(){
+    for(let r=0;r&lt;N;r++)for(let c=0;c&lt;N;c++){
+      const i=r*N+c;
+      for(const j of [c+1&lt;N?i+1:-1,r+1&lt;N?i+N:-1]){
+        if(j&lt;0)continue;
+        swap(i,j);
+        const ok=findMatches(board).size&gt;0;
+        swap(i,j);
+        if(ok)return true;
+      }
+    }
+    return false;
+  }
+
+  function randomBoard(){
+    let b;
+    do{
+      b=Array.from({length:N},()=&gt;Array(N).fill(null));
+      for(let r=0;r&lt;N;r++)for(let c=0;c&lt;N;c++){
+        const choices=TYPES.filter(t=&gt;
+          !(c&gt;=2&amp;&amp;b[r][c-1]===t&amp;&amp;b[r][c-2]===t)&amp;&amp;
+          !(r&gt;=2&amp;&amp;b[r-1][c]===t&amp;&amp;b[r-2][c]===t));
+        b[r][c]=choices[Math.floor(Math.random()*choices.length)];
+      }
+    }while(!hasMoveOn(b));
+    return b;
+  }
+
+  function hasMoveOn(b){
+    const old=board;board=b;
+    const result=hasMove();board=old;return result;
+  }
+
+  function render(){
+    buttons.forEach((btn,i)=&gt;{
+      const t=board[Math.floor(i/N)][i%N];
+      if(btn.dataset.type!==(t||&#39;&#39;)){
+        btn.dataset.type=t||&#39;&#39;;
+        btn.innerHTML=t===&#39;A&#39;?&#39;&lt;img src=&quot;data:image/png;base64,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&quot; alt=&quot;&quot; draggable=&quot;false&quot;&gt;&#39;:t?`&lt;span&gt;${GLYPH[t]}&lt;/span&gt;`:&#39;&#39;;
+      }
+      btn.disabled=!t||over;
+      btn.className=&#39;tile&#39;+(t?&#39; t&#39;+t:&#39; empty&#39;);
+      if(i===selected)btn.classList.add(&#39;selected&#39;);
+      if(tutorial===0&amp;&amp;i===1||tutorial===1&amp;&amp;i===7)btn.classList.add(&#39;guide&#39;);
+      if(matched.has(i))btn.classList.add(&#39;matched&#39;);
+      if(invalid.has(i))btn.classList.add(&#39;invalid&#39;);
+      if(dropping.has(i))btn.classList.add(&#39;drop&#39;);
+      const name=t===&#39;A&#39;?&#39;数字 323&#39;:t?GLYPH[t]:&#39;空&#39;;
+      btn.setAttribute(&#39;aria-label&#39;,`第 ${Math.floor(i/N)+1} 行第 ${i%N+1} 列，${name}`);
+    });
+    scoreEl.textContent=score;
+  }
+
+  function setStatus(){
+    statusEl.textContent=tutorial===0?&#39;新手教程：先点击第 1 行第 2 列（B）&#39;:
+      tutorial===1?&#39;再点击第 2 行第 2 列（A），交换 B 与 A&#39;:&#39;教程完成！继续交换相邻方块。&#39;;
+  }
+
+  function restart(){
+    runId++;board=initial();score=0;selected=-1;busy=false;over=false;tutorial=0;
+    matched.clear();invalid.clear();dropping.clear();
+    overlay.classList.remove(&#39;show&#39;);setStatus();render();
+  }
+
+  async function onTile(i){
+    if(busy||over||!board[Math.floor(i/N)][i%N])return;
+    if(tutorial&lt;2){
+      const expected=tutorial===0?1:7;
+      if(i!==expected){invalid=new Set([expected]);render();await sleep(300);invalid.clear();render();return;}
+      if(tutorial===0){selected=i;tutorial=1;setStatus();render();return;}
+      tutorial=2;await attempt(1,7);return;
+    }
+    if(selected&lt;0){selected=i;render();return;}
+    if(selected===i){selected=-1;render();return;}
+    if(adjacent(selected,i))await attempt(selected,i);
+    else{selected=i;render();}
+  }
+
+  async function attempt(a,b){
+    const id=runId;
+    busy=true;selected=-1;swap(a,b);render();
+    await sleep(180);
+    if(id!==runId)return;
+    if(!findMatches(board).size){
+      invalid=new Set([a,b]);render();
+      await sleep(300);
+      if(id!==runId)return;
+      invalid.clear();swap(a,b);render();busy=false;return;
+    }
+    await resolve(id);
+    if(id!==runId)return;
+    busy=false;setStatus();render();
+  }
+
+  async function resolve(id){
+    while(true){
+      const found=findMatches(board);
+      if(!found.size)break;
+      matched=found;score+=found.size*10;
+      statusEl.textContent=&#39;消除成功！&#39;;
+      if(score&gt;=GOAL){
+        matched.clear();
+        found.forEach(i=&gt;board[Math.floor(i/N)][i%N]=null);
+        render();endGame(true);return;
+      }
+      render();
+      await sleep(220);
+      if(id!==runId)return;
+      matched.clear();
+      found.forEach(i=&gt;board[Math.floor(i/N)][i%N]=null);
+      render();
+      await sleep(100);
+      if(id!==runId)return;
+      dropping=new Set();
+      for(let c=0;c&lt;N;c++){
+        let write=N-1;
+        for(let r=N-1;r&gt;=0;r--)if(board[r][c]){
+          board[write][c]=board[r][c];
+          if(write!==r)dropping.add(write*N+c);
+          write--;
+        }
+        while(write&gt;=0){
+          board[write][c]=TYPES[Math.floor(Math.random()*TYPES.length)];
+          dropping.add(write*N+c);write--;
+        }
+      }
+      render();
+      await sleep(220);
+      if(id!==runId)return;
+      dropping.clear();render();
+    }
+    if(!hasMove()){
+      board=randomBoard();
+      statusEl.textContent=&#39;没有可消除组合，棋盘已重新洗牌。&#39;;
+      dropping=new Set(buttons.map((_,i)=&gt;i));render();
+      await sleep(220);
+      if(id!==runId)return;
+      dropping.clear();
+    }
+  }
+
+  function endGame(won){
+    if(over)return;
+    over=true;busy=false;
+    overlay.textContent=won?&#39;胜利！&#39;:&#39;&#39;;
+    overlay.classList.add(&#39;show&#39;);
+    statusEl.textContent=won?&#39;恭喜达到 90 分！&#39;:&#39;&#39;;
+    render();
+    window.parent.postMessage({type:&#39;GAME_OVER&#39;,score,won},&#39;*&#39;);
+  }
+
+  document.getElementById(&#39;restart&#39;).addEventListener(&#39;click&#39;,restart);
+  restart();
+})();
+&lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;"></iframe></html>
